@@ -21,6 +21,15 @@ import {
 
 type CopyTab = 'svg' | 'datauri' | 'jsx';
 
+function stripRootDimensions(svg: string): string {
+  const doc = new DOMParser().parseFromString(svg, 'image/svg+xml');
+  const root = doc.documentElement;
+  if (doc.querySelector('parsererror') || !root.hasAttribute('viewBox')) return svg;
+  root.removeAttribute('width');
+  root.removeAttribute('height');
+  return new XMLSerializer().serializeToString(doc);
+}
+
 export default function SvgOptimiserTool() {
   const [input, setInput] = useState('');
   const [fileName, setFileName] = useState('icon');
@@ -28,8 +37,66 @@ export default function SvgOptimiserTool() {
   const [outputTab, setOutputTab] = useState<CopyTab>('svg');
   const [zoom, setZoom] = useState(100);
   const [copied, setCopied] = useState(false);
+  const [svgoOutput, setSvgoOutput] = useState('');
+  const [svgoError, setSvgoError] = useState('');
+  const [engineLabel, setEngineLabel] = useState('SVGO v4 AST');
 
-  const result = useMemo(() => optimiseSvgMarkup(input, options), [input, options]);
+  const fallbackResult = useMemo(() => optimiseSvgMarkup(input, options), [input, options]);
+
+  useEffect(() => {
+    if (!input.trim()) {
+      setSvgoOutput('');
+      setSvgoError('');
+      return;
+    }
+    let cancelled = false;
+    const run = async () => {
+      try {
+        const { optimize } = await import('svgo/browser');
+        const out = optimize(input, {
+          multipass: true,
+          floatPrecision: options.precision,
+          plugins: [
+            {
+              name: 'preset-default',
+              params: {
+                overrides: {
+                  removeComments: options.stripComments ? undefined : false,
+                  removeMetadata: options.stripMetadata ? undefined : false,
+                  collapseGroups: options.removeEmptyGroups ? undefined : false,
+                },
+              },
+            },
+            {
+              name: 'removeAttrs',
+              params: { attrs: '(data-.*)' },
+            },
+          ],
+        });
+        const finalSvg = options.stripRootDimensions ? stripRootDimensions(out.data) : out.data;
+        if (!cancelled) {
+          setSvgoOutput(finalSvg);
+          setSvgoError('');
+          setEngineLabel('SVGO v4 AST');
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setSvgoOutput(fallbackResult.svg);
+          setSvgoError(err instanceof Error ? err.message : '');
+          setEngineLabel('FALLBACK XML');
+        }
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [input, options, fallbackResult.svg]);
+
+  const result = useMemo(
+    () => ({ svg: svgoOutput || fallbackResult.svg, error: svgoError || fallbackResult.error }),
+    [svgoOutput, svgoError, fallbackResult]
+  );
   const optimisedSvg = result.svg;
 
   const previewBlobUrl = useMemo(() => {
@@ -86,7 +153,7 @@ export default function SvgOptimiserTool() {
         title="SVG Optimiser"
         subtitle="Minify SVG XML, strip editor metadata & round decimals; export SVG, Data URI or React JSX"
         icon="FileImage"
-        meta={optimisedSvg ? `${savedPct}% SAVED` : 'CLIENT-SIDE XML'}
+        meta={optimisedSvg ? `${savedPct}% SAVED · ${engineLabel}` : engineLabel}
         actions={
           input && (
             <button type="button" onClick={clear} className="wb-btn border-0">

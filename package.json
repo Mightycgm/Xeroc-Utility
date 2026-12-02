@@ -9,13 +9,15 @@
     "lint": "eslint"
   },
   "dependencies": {
-    "@imgly/background-removal": "^1.7.0",
+    "@bjorn3/browser_wasi_shim": "^0.4.2",
+    "@huggingface/transformers": "^3.8.1",
     "@tailwindcss/typography": "^0.5.20",
     "@types/crypto-js": "^4.2.2",
     "@types/turndown": "^5.0.6",
     "axios": "^1.19.0",
     "browser-image-compression": "^2.0.2",
     "bwip-js": "^4.11.4",
+    "color-name-list": "^14.86.0",
     "crypto-js": "^4.1.1",
     "diff": "^9.0.0",
     "framer-motion": "^13.1.0",
@@ -43,6 +45,7 @@
     "react-markdown": "^10.1.0",
     "react-syntax-highlighter": "^16.1.1",
     "remark-gfm": "^4.0.1",
+    "svgo": "^4.1.0",
     "turndown": "^7.2.5",
     "zustand": "^5.0.15"
   },

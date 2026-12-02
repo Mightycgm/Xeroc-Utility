@@ -24,6 +24,7 @@ import {
 } from '@/components/workbench/Workbench';
 import { downloadBlob, formatBytes } from '@/lib/download';
 import { refineCutoutAlpha } from '@/lib/engines/image';
+import { removeBackgroundRmbg, RMBG_MODEL_ID, type BgDevice } from '@/lib/engines/bg-removal';
 
 type ViewMode = 'slider' | 'cutout' | 'original';
 type EngineMode = 'open_weights' | 'cloud';
@@ -41,7 +42,8 @@ export default function BackgroundRemoverTool() {
   const [statusText, setStatusText] = useState('');
   const [progressPercent, setProgressPercent] = useState(0);
   const [errorMessage, setErrorMessage] = useState('');
-  const [engineReady, setEngineReady] = useState(false);
+  const [engineReady, setEngineReady] = useState(true);
+  const [activeDevice, setActiveDevice] = useState<BgDevice | null>(null);
 
   const [engineMode, setEngineMode] = useState<EngineMode>('open_weights');
   const [withoutBgKey, setWithoutBgKey] = useState(() => {
@@ -72,22 +74,8 @@ export default function BackgroundRemoverTool() {
   const originalUrlRef = useRef('');
 
   useEffect(() => {
-    let mounted = true;
-    const warmUp = async () => {
-      try {
-        const { preload } = await import('@imgly/background-removal');
-        if (preload) {
-          await preload({ model: 'isnet_quint8' });
-        }
-      } catch {
-        // preload is best-effort
-      } finally {
-        if (mounted) setEngineReady(true);
-      }
-    };
-    void warmUp();
+    setEngineReady(true);
     return () => {
-      mounted = false;
       if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current);
     };
   }, []);
@@ -207,42 +195,16 @@ export default function BackgroundRemoverTool() {
       }
 
       try {
-        setStatusText('Initialising local ISNet engine...');
-        setProgressPercent(20);
-        const { removeBackground } = await import('@imgly/background-removal');
+        setStatusText(`Loading ${RMBG_MODEL_ID} (fp16 WebGPU/WASM)...`);
+        setProgressPercent(15);
 
-        const progressCb = (key: string, current: number, total: number) => {
-          if (total > 0) {
-            const pct = Math.min(95, Math.round((current / total) * 100));
-            setProgressPercent(pct);
-            if (key.includes('fetch') || key.includes('download')) {
-              setStatusText(`Fetching neural weights: ${pct}%`);
-            } else {
-              setStatusText(`Segmenting foreground: ${pct}%`);
-            }
-          }
-        };
-
-        let blob: Blob;
-        try {
-          blob = await removeBackground(file, {
-            model: 'isnet_quint8',
-            rescale: true,
-            device: 'gpu',
-            progress: progressCb,
-            debug: false,
-          });
-        } catch {
-          setStatusText('Running CPU inference fallback...');
-          blob = await removeBackground(file, {
-            model: 'isnet_quint8',
-            rescale: true,
-            device: 'cpu',
-            progress: progressCb,
-            debug: false,
-          });
-        }
-
+        const { blob, device } = await removeBackgroundRmbg(previewUrl, ({ percent }) => {
+          const pct = Math.max(15, Math.min(92, percent));
+          setProgressPercent(pct);
+          setStatusText(`Fetching ${RMBG_MODEL_ID} weights: ${percent}%`);
+        });
+        setActiveDevice(device);
+        setStatusText(`Finalising cutout (${device.toUpperCase()})...`);
         await finalizeCutout(blob);
       } catch (err) {
         setErrorMessage(
@@ -337,14 +299,16 @@ export default function BackgroundRemoverTool() {
     <WorkbenchFrame>
       <WorkbenchHeader
         title="Background Remover"
-        subtitle="Remove image backgrounds locally with ISNet neural segmentation or custom withoutBG endpoint"
+        subtitle="High-precision segmentation via briaai/RMBG-1.4 (fp16 WebGPU/WASM) with optional withoutBG override"
         icon="Eraser"
         meta={
-          dimensions
-            ? `${dimensions.w} x ${dimensions.h} px`
-            : engineReady
-              ? 'ENGINE READY'
-              : 'WARMING UP'
+          activeDevice
+            ? `RMBG-1.4 · ${activeDevice.toUpperCase()}`
+            : dimensions
+              ? `${dimensions.w} x ${dimensions.h} px`
+              : engineReady
+                ? 'RMBG-1.4 FP16'
+                : 'LOADING...'
         }
         actions={
           currentFile && (

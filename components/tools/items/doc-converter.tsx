@@ -18,8 +18,13 @@ import {
   WorkbenchSection,
 } from '@/components/workbench/Workbench';
 import { useCarryStore } from '@/lib/carry-store';
-import { downloadText } from '@/lib/download';
+import { downloadBlob, downloadText } from '@/lib/download';
 import { convertDocument, type DocFormat } from '@/lib/engines/text';
+import {
+  PANDOC_FORMATS,
+  runPandocConvert,
+  type PandocFormatId,
+} from '@/lib/engines/pandoc/client';
 
 const FORMAT_OPTIONS: { value: DocFormat; label: string; ext: string; mime: string }[] = [
   { value: 'markdown', label: 'Markdown', ext: 'md', mime: 'text/markdown;charset=utf-8' },
@@ -81,11 +86,22 @@ function detectFormatFromFilename(filename: string): DocFormat | null {
 }
 
 export default function DocConverterTool() {
+  const [engineMode, setEngineMode] = useState<'instant' | 'pandoc'>('instant');
   const [fromFormat, setFromFormat] = useState<DocFormat>('markdown');
   const [toFormat, setToFormat] = useState<DocFormat>('html');
   const [input, setInput] = useState<string>(SAMPLES.markdown);
   const [viewMode, setViewMode] = useState<'code' | 'preview'>('code');
   const [copied, setCopied] = useState(false);
+
+  // Pandoc WASM state
+  const [pandocFrom, setPandocFrom] = useState<PandocFormatId>('markdown');
+  const [pandocTo, setPandocTo] = useState<PandocFormatId>('docx');
+  const [pandocFile, setPandocFile] = useState<File | null>(null);
+  const [pandocBusy, setPandocBusy] = useState(false);
+  const [pandocProgress, setPandocProgress] = useState('');
+  const [pandocResultText, setPandocResultText] = useState('');
+  const [pandocResultBlob, setPandocResultBlob] = useState<{ blob: Blob; filename: string } | null>(null);
+  const [pandocError, setPandocError] = useState('');
 
   const consumeText = useCarryStore((s) => s.consumeText);
   const consumeFile = useCarryStore((s) => s.consumeFile);
@@ -206,13 +222,49 @@ export default function DocConverterTool() {
 </html>`;
   }, [toFormat, conversion.output]);
 
+  const handlePandocConvert = async () => {
+    setPandocBusy(true);
+    setPandocError('');
+    setPandocResultText('');
+    setPandocResultBlob(null);
+    setPandocProgress('Initialising Pandoc WASM engine...');
+    try {
+      const res = await runPandocConvert({
+        from: pandocFrom,
+        to: pandocTo,
+        textInput: pandocFile ? undefined : input,
+        fileInput: pandocFile || undefined,
+        onProgress: (pct, mb) => {
+          setPandocProgress(
+            pct !== null ? `Downloading Pandoc WASM: ${pct}% (${mb} MB)` : `Downloading Pandoc WASM: ${mb} MB`
+          );
+        },
+      });
+      if (res.blob) {
+        setPandocResultBlob({ blob: res.blob, filename: res.filename });
+      } else if (typeof res.text === 'string') {
+        setPandocResultText(res.text);
+      }
+      setPandocProgress('');
+    } catch (err) {
+      setPandocError(err instanceof Error ? err.message : 'Pandoc conversion failed');
+      setPandocProgress('');
+    } finally {
+      setPandocBusy(false);
+    }
+  };
+
   return (
     <WorkbenchFrame>
       <WorkbenchHeader
         title="Document Converter"
-        subtitle="Convert Markdown, HTML, Plain Text, CSV & JSON tables client-side"
+        subtitle="Instant MD/HTML/CSV/JSON + full Pandoc WASM for Word (.docx), LaTeX & EPUB"
         icon="FileType2"
-        meta={`${fromFormat.toUpperCase()} -> ${toFormat.toUpperCase()}`}
+        meta={
+          engineMode === 'pandoc'
+            ? `PANDOC WASM · ${pandocFrom.toUpperCase()} -> ${pandocTo.toUpperCase()}`
+            : `${fromFormat.toUpperCase()} -> ${toFormat.toUpperCase()}`
+        }
         actions={
           <>
             <label className="wb-btn-ghost cursor-pointer">
@@ -246,6 +298,164 @@ export default function DocConverterTool() {
         }
       />
 
+      {/* Engine Switcher */}
+      <div className="border-b border-[var(--border)] bg-[var(--bg)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="w-full sm:w-auto sm:min-w-[360px]">
+          <Segmented
+            value={engineMode}
+            onChange={setEngineMode}
+            options={[
+              { value: 'instant', label: 'Instant (MD/HTML/CSV/JSON)' },
+              { value: 'pandoc', label: 'Pandoc WASM (DOCX/LaTeX/EPUB)' },
+            ]}
+          />
+        </div>
+        <span className="font-mono text-[11px] text-[var(--muted-fg)]">
+          {engineMode === 'pandoc'
+            ? 'Runs full Pandoc 3 WASM in-browser (fetches runtime once on first convert)'
+            : 'Zero-latency local conversion'}
+        </span>
+      </div>
+
+      {engineMode === 'pandoc' ? (
+        <div className="p-4 md:p-5 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block font-mono text-[11px] uppercase text-[var(--muted-fg)] mb-1.5">
+                Source Format
+              </label>
+              <select
+                className="wb-select font-mono text-xs"
+                value={pandocFrom}
+                onChange={(e) => setPandocFrom(e.target.value as PandocFormatId)}
+              >
+                {PANDOC_FORMATS.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block font-mono text-[11px] uppercase text-[var(--muted-fg)] mb-1.5">
+                Target Format
+              </label>
+              <select
+                className="wb-select font-mono text-xs"
+                value={pandocTo}
+                onChange={(e) => setPandocTo(e.target.value as PandocFormatId)}
+              >
+                {PANDOC_FORMATS.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="wb-btn text-xs cursor-pointer">
+              <FileUp className="w-3.5 h-3.5" />
+              <span>{pandocFile ? pandocFile.name : 'Upload DOCX / EPUB / TEX / MD file'}</span>
+              <input
+                type="file"
+                accept=".docx,.epub,.tex,.md,.html,.rst,.org,.txt"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0] || null;
+                  setPandocFile(f);
+                  if (f) {
+                    const lower = f.name.toLowerCase();
+                    if (lower.endsWith('.docx')) setPandocFrom('docx');
+                    else if (lower.endsWith('.epub')) setPandocFrom('epub');
+                    else if (lower.endsWith('.tex')) setPandocFrom('latex');
+                    else if (lower.endsWith('.rst')) setPandocFrom('rst');
+                    else if (lower.endsWith('.org')) setPandocFrom('org');
+                    else if (lower.endsWith('.html') || lower.endsWith('.htm')) setPandocFrom('html');
+                    else if (lower.endsWith('.md')) setPandocFrom('markdown');
+                  }
+                  e.target.value = '';
+                }}
+              />
+            </label>
+            {pandocFile && (
+              <button type="button" className="wb-btn-ghost text-xs" onClick={() => setPandocFile(null)}>
+                Clear file (use text input)
+              </button>
+            )}
+            <button
+              type="button"
+              className="wb-btn-primary text-xs ml-auto"
+              disabled={pandocBusy || (!pandocFile && !input.trim())}
+              onClick={() => void handlePandocConvert()}
+            >
+              {pandocBusy ? pandocProgress || 'Converting...' : `Convert with Pandoc (${pandocFrom} -> ${pandocTo})`}
+            </button>
+          </div>
+
+          {!pandocFile && (
+            <textarea
+              className="wb-textarea min-h-[200px] font-mono text-xs"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Paste source document content here, or upload a binary file (.docx / .epub) above..."
+            />
+          )}
+
+          {pandocError && (
+            <div className="border border-[var(--danger)] bg-[var(--danger)]/10 p-3 font-mono text-xs text-[var(--danger)]">
+              {pandocError}
+            </div>
+          )}
+
+          {pandocResultBlob && (
+            <div className="border border-[var(--success)]/40 bg-[var(--success)]/10 p-4 flex items-center justify-between gap-3">
+              <span className="font-mono text-xs text-[var(--success)]">
+                Ready: {pandocResultBlob.filename} ({(pandocResultBlob.blob.size / 1024).toFixed(1)} KB)
+              </span>
+              <button
+                type="button"
+                className="wb-btn-primary text-xs"
+                onClick={() => downloadBlob(pandocResultBlob.blob, pandocResultBlob.filename)}
+              >
+                <Download className="w-3.5 h-3.5" /> Download {pandocResultBlob.filename}
+              </button>
+            </div>
+          )}
+
+          {pandocResultText && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-[11px] uppercase text-[var(--muted-fg)]">Pandoc Output</span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    className="wb-btn text-xs"
+                    onClick={() => void navigator.clipboard.writeText(pandocResultText)}
+                  >
+                    <Copy className="w-3.5 h-3.5" /> Copy
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-btn-primary text-xs"
+                    onClick={() =>
+                      downloadText(
+                        pandocResultText,
+                        `converted.${PANDOC_FORMATS.find((f) => f.id === pandocTo)?.ext || 'txt'}`
+                      )
+                    }
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download
+                  </button>
+                </div>
+              </div>
+              <textarea readOnly className="wb-textarea min-h-[240px] font-mono text-xs" value={pandocResultText} />
+            </div>
+          )}
+        </div>
+      ) : (
+      <>
       {/* Format selectors bar */}
       <div className="grid grid-cols-1 lg:grid-cols-2 border-b-2 border-[var(--border-strong)] bg-[var(--card)]">
         <div className="p-3 md:p-4 border-b lg:border-b-0 lg:border-r border-[var(--border)] space-y-2">
@@ -384,6 +594,8 @@ export default function DocConverterTool() {
           )}
         </WorkbenchSection>
       </div>
+      </>
+      )}
     </WorkbenchFrame>
   );
 }

@@ -1,3 +1,5 @@
+import { colornames as COLOR_NAME_LIST } from 'color-name-list';
+
 export type Triple = [number, number, number];
 export type Quad = [number, number, number, number];
 
@@ -989,16 +991,41 @@ const NAMED_COLOURS: NamedColour[] = RAW_NAMED_COLOURS.map(([name, hex]) => ({
   rgb: hexToRgb(hex) ?? [0, 0, 0],
 }));
 
+interface ParsedNamedColour {
+  name: string;
+  r: number;
+  g: number;
+  b: number;
+}
+
+let parsedColorListCache: ParsedNamedColour[] | null = null;
+
+function getColorNameDatabase(): ParsedNamedColour[] {
+  if (parsedColorListCache) return parsedColorListCache;
+  parsedColorListCache = (COLOR_NAME_LIST as { name: string; hex: string }[]).map((entry) => {
+    const h = entry.hex.startsWith('#') ? entry.hex.slice(1) : entry.hex;
+    return {
+      name: entry.name,
+      r: parseInt(h.slice(0, 2), 16) || 0,
+      g: parseInt(h.slice(2, 4), 16) || 0,
+      b: parseInt(h.slice(4, 6), 16) || 0,
+    };
+  });
+  return parsedColorListCache;
+}
+
 export function getNearestColourName(hex: string): string {
   const rgb = hexToRgb(hex);
   if (!rgb) return 'Unknown';
+  const db = getColorNameDatabase();
   let bestName = 'Unknown';
   let bestDist = Infinity;
-  for (const item of NAMED_COLOURS) {
-    const dr = rgb[0] - item.rgb[0];
-    const dg = rgb[1] - item.rgb[1];
-    const db = rgb[2] - item.rgb[2];
-    const d = dr * dr + dg * dg + db * db;
+  for (let i = 0; i < db.length; i++) {
+    const item = db[i];
+    const dr = rgb[0] - item.r;
+    const dg = rgb[1] - item.g;
+    const dbv = rgb[2] - item.b;
+    const d = dr * dr + dg * dg + dbv * dbv;
     if (d < bestDist) {
       bestDist = d;
       bestName = item.name;

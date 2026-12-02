@@ -26,8 +26,13 @@ import {
   canvasToIcoBlob,
   loadImageFromFile,
 } from '@/lib/engines/image';
+import {
+  canvasToIcnsBlob,
+  canvasToJxlBlob,
+  canvasToTiffBlob,
+} from '@/lib/engines/jxl-tiff';
 
-type TargetFormat = 'png' | 'jpeg' | 'webp' | 'gif' | 'bmp' | 'ico';
+type TargetFormat = 'png' | 'jpeg' | 'webp' | 'jxl' | 'gif' | 'bmp' | 'tiff' | 'ico' | 'icns';
 type ResizeMode = 'original' | 'dimensions' | 'scale';
 type BgFill = 'transparent' | 'white' | 'black';
 
@@ -44,9 +49,12 @@ const FORMATS: FormatSpec[] = [
   { id: 'png', label: 'PNG', ext: 'png', mime: 'image/png', lossy: false, opaque: false },
   { id: 'jpeg', label: 'JPEG', ext: 'jpg', mime: 'image/jpeg', lossy: true, opaque: true },
   { id: 'webp', label: 'WebP', ext: 'webp', mime: 'image/webp', lossy: true, opaque: false },
+  { id: 'jxl', label: 'JXL', ext: 'jxl', mime: 'image/jxl', lossy: true, opaque: false },
   { id: 'gif', label: 'GIF', ext: 'gif', mime: 'image/gif', lossy: false, opaque: false },
   { id: 'bmp', label: 'BMP', ext: 'bmp', mime: 'image/bmp', lossy: false, opaque: true },
+  { id: 'tiff', label: 'TIFF', ext: 'tiff', mime: 'image/tiff', lossy: false, opaque: false },
   { id: 'ico', label: 'ICO', ext: 'ico', mime: 'image/x-icon', lossy: false, opaque: false },
+  { id: 'icns', label: 'ICNS', ext: 'icns', mime: 'image/icns', lossy: false, opaque: false },
 ];
 
 interface QueueItem {
@@ -193,6 +201,12 @@ export default function ImageConverterTool() {
         blob = await canvasToBmpBlob(canvas);
       } else if (format === 'ico') {
         blob = await canvasToIcoBlob(canvas, icoSize);
+      } else if (format === 'icns') {
+        blob = await canvasToIcnsBlob(canvas);
+      } else if (format === 'tiff') {
+        blob = canvasToTiffBlob(canvas);
+      } else if (format === 'jxl') {
+        blob = await canvasToJxlBlob(canvas, Math.round(quality * 100));
       } else if (format === 'gif') {
         blob = await canvasToGifBlob(canvas);
       } else {
