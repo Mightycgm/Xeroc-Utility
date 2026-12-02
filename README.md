@@ -1,71 +1,44 @@
-# ⚡ UtilityHub
+# ⚡ UtilityHub by Mightycgm
 
-A free, privacy-first collection of online utility tools built with Next.js 14, deployed on GitHub Pages.
+A collection of **56 local-first, privacy-first browser tools** built with **Next.js 16 + React 19 + TypeScript + Tailwind v4**, designed with an **Industrial Workbench ("Dense / Flush / Hairline")** UI and deployed statically on GitHub Pages.
 
-**🌐 Live:** [https://mightycgm.github.io/Mightycgm-Utility](https://mightycgm.github.io/Mightycgm-Utility)
-
----
-
-## 🛠 Tools Available
-
-| Tool | Description |
-|------|-------------|
-| 📷 **QR Code Suite** | Generate & decode QR codes |
-| ✂️ **Background Remover** | AI-powered BG removal (client-side WASM) |
-| 🎨 **Color Picker** | 7 picker types + HEX/RGB/HSL/CMYK/HSV converter |
-| 📄 **PDF Tools** | Merge, split, PDF↔Images |
-| 📝 **Text Share** | Share long text via JSONBin.io |
-| 📋 **Log Share** | Share code/logs with syntax highlighting |
-| 🖼️ **Image Tools** | Compress & convert images |
-| {} **JSON Tools** | Format, validate, minify JSON |
-| 🔧 **Dev Tools** | Base64, URL encode, Hash, JWT, UUID, Regex |
-| ✏️ **Text Tools** | Diff, Markdown preview, Word counter |
-| 🔄 **Converters** | Unit, number base (bin/oct/hex), timestamp |
+**Live:** [https://mightycgm.github.io/Mightycgm-Utility](https://mightycgm.github.io/Mightycgm-Utility)
 
 ---
 
-## 🔒 Privacy First
+## Highlights
 
-- All processing happens **in your browser**
-- No data is uploaded to any server (except Text/Log Share via your own JSONBin API key)
-- No login required
+- **Smart Omnibox & `Ctrl+K` Command Palette:** Search all 56 tools, drop any file to route directly to compatible tools with auto-loaded input, or paste `#HEX` colours, JSON, Base64, Unix timestamps, and math expressions for instant inline results.
+- **Industrial Workbench UI:** Crisp `0px` corners, `2px` outer tool frames, `1px` segmented controls, `lucide-react` SVG icons, and no-flash **Dark (Obsidian + Crimson) / Light (Warm Paper)** theme toggle.
+- **Zero-Server Sharing:** Instant `#z=` deflate-compressed link sharing for **Text Share**, **Log Share**, and **URL Shortener** without requiring any API key (plus optional JSONBin cloud mode).
+- **100% Client-Side Privacy:** Image processing, ONNX WASM AI background removal, audio/video editing, and PDF manipulation run completely inside your browser.
 
 ---
 
-## 🚀 Deploy
+## 56 Tools Across 8 Workbenches
 
-This project auto-deploys to GitHub Pages via GitHub Actions on every push to `main`.
+| Category | Tools |
+| :--- | :--- |
+| **Colour (9)** | Colour Atlas, Colour Converter, Contrast Checker, Gradient Generator, Harmony Generator, Palette Collection, Palette Extractor, Palette Generator, Tailwind Shade Generator |
+| **Images & Assets (10)** | Background Remover, Favicon Generator, Image Converter, Image De-skewer, Metadata Stripper, Paste Image, Placeholder Generator, SVG Optimiser, Base64 Image Encoder, Watermarker |
+| **Audio & Video (5)** | Audio Extractor, Audio Normaliser, Video Muter, Video to GIF, Video Trimmer |
+| **Typography & Text (8)** | Document Converter, Text Editor, Glyph Browser, PX to REM, Text Diff, Typography Calculator, Word Counter (TH/EN), Text Share |
+| **PDF (6)** | PDF to Markdown, PDF Organiser, Images to PDF, PDF Rotate & Crop, PDF Page Numbers, PDF Compressor |
+| **Dev Tools (7)** | Cron Builder, HTTP Status, JSON Formatter, Meta Tag Generator, Tailwind Cheat Sheet, UUID Generator, Log Share |
+| **Other Tools (6)** | QR Generator (URL/Wi-Fi/vCard/Batch + Scanner), Barcode Generator, Password Generator, Cipher Decoder, Text Scratchpad, URL Shortener |
+| **Calculators (5)** | Algebra Calculator, Base Converter, Encoding Tools, Time Calculator, Unit Converter |
 
-### Local Development
+---
+
+## Local Development
+
 ```bash
-npm install
+npm install --legacy-peer-deps
 npm run dev
 ```
 
-### Production Build
+## Static Build
+
 ```bash
 npm run build
 ```
-
----
-
-## ⚙️ Tech Stack
-
-- **Framework:** Next.js 16 (App Router, Static Export)
-- **Styling:** Tailwind CSS v4
-- **Libraries:** jsQR, qrcode, @imgly/background-removal, pdf-lib, pdfjs-dist, react-colorful, prism-react-renderer, crypto-js, and more
-- **Deployment:** GitHub Pages via GitHub Actions
-
----
-
-## 📝 Setup JSONBin.io (for Text/Log Share)
-
-1. Create a free account at [jsonbin.io](https://jsonbin.io)
-2. Copy your **Master Key** from the API Keys section
-3. Go to **Settings** in the app and paste your key
-
----
-
-## 📄 License
-
-MIT — Free to use and modify.

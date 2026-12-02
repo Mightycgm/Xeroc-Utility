@@ -1,166 +1,240 @@
 'use client';
-import { useState, useEffect } from 'react';
-import ToolPageWrapper from '@/components/layout/ToolPageWrapper';
+
+import React, { useEffect, useState } from 'react';
+import { Check, KeyRound, Moon, Scissors, Sun, Trash2 } from 'lucide-react';
+import {
+  Segmented,
+  WorkbenchFrame,
+  WorkbenchHeader,
+  WorkbenchSection,
+} from '@/components/workbench/Workbench';
 
 export default function SettingsPage() {
+  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [apiKey, setApiKey] = useState('');
   const [withoutBgKey, setWithoutBgKey] = useState('');
   const [withoutBgEndpoint, setWithoutBgEndpoint] = useState('');
-  const [saved, setSaved] = useState(false);
-  const [withoutBgSaved, setWithoutBgSaved] = useState(false);
+  const [savedFlag, setSavedFlag] = useState('');
 
   useEffect(() => {
-    setTimeout(() => {
+    setTheme(document.documentElement.classList.contains('light') ? 'light' : 'dark');
+    try {
       setApiKey(localStorage.getItem('jsonbin_api_key') || '');
       setWithoutBgKey(localStorage.getItem('withoutbg_api_key') || '');
       setWithoutBgEndpoint(localStorage.getItem('withoutbg_endpoint') || '');
-    }, 0);
+    } catch {}
   }, []);
 
+  const flash = (msg: string) => {
+    setSavedFlag(msg);
+    setTimeout(() => setSavedFlag(''), 2000);
+  };
+
+  const applyTheme = (next: 'dark' | 'light') => {
+    setTheme(next);
+    document.documentElement.classList.toggle('light', next === 'light');
+    try {
+      localStorage.setItem('uh-theme', next);
+    } catch {}
+    flash('theme');
+  };
+
   const saveJsonBin = () => {
-    localStorage.setItem('jsonbin_api_key', apiKey.trim());
-    setSaved(true);
-    setTimeout(() => setSaved(false), 2000);
+    try {
+      localStorage.setItem('jsonbin_api_key', apiKey.trim());
+      flash('jsonbin');
+    } catch {}
   };
 
   const clearJsonBin = () => {
-    localStorage.removeItem('jsonbin_api_key');
+    try {
+      localStorage.removeItem('jsonbin_api_key');
+    } catch {}
     setApiKey('');
   };
 
   const saveWithoutBg = () => {
-    localStorage.setItem('withoutbg_api_key', withoutBgKey.trim());
-    localStorage.setItem('withoutbg_endpoint', withoutBgEndpoint.trim());
-    setWithoutBgSaved(true);
-    setTimeout(() => setWithoutBgSaved(false), 2000);
+    try {
+      localStorage.setItem('withoutbg_api_key', withoutBgKey.trim());
+      localStorage.setItem('withoutbg_endpoint', withoutBgEndpoint.trim());
+      flash('withoutbg');
+    } catch {}
   };
 
   const clearWithoutBg = () => {
-    localStorage.removeItem('withoutbg_api_key');
-    localStorage.removeItem('withoutbg_endpoint');
+    try {
+      localStorage.removeItem('withoutbg_api_key');
+      localStorage.removeItem('withoutbg_endpoint');
+    } catch {}
     setWithoutBgKey('');
     setWithoutBgEndpoint('');
   };
 
+  const clearLocalDrafts = () => {
+    try {
+      const keys = Object.keys(localStorage).filter(
+        (k) =>
+          k.startsWith('uh-') ||
+          k.includes('scratchpad') ||
+          k.includes('shortener') ||
+          k.includes('history')
+      );
+      for (const k of keys) {
+        if (k !== 'uh-theme') localStorage.removeItem(k);
+      }
+      flash('drafts');
+    } catch {}
+  };
+
   return (
-    <ToolPageWrapper title="Settings" description="Configure API keys and preferences" emoji="⚙️">
-      <div className="max-w-2xl space-y-8">
-        {/* withoutBG Integration */}
-        <div className="tool-card p-6 space-y-4">
-          <div className="flex items-center gap-3">
-            <span className="text-2xl">✂️</span>
-            <div>
-              <h2 className="font-semibold text-white">withoutBG Configuration (Optional)</h2>
-              <p className="text-sm text-[var(--muted-text)]">
-                Connect to withoutBG Cloud API or your own self-hosted inference server
-              </p>
+    <WorkbenchFrame>
+      <WorkbenchHeader
+        title="Settings"
+        subtitle="Theme preferences, optional cloud API keys & local browser storage"
+        icon="SlidersHorizontal"
+      />
+
+      <div className="divide-y divide-[var(--border)]">
+        {/* Theme */}
+        <WorkbenchSection
+          title="Appearance"
+          right={
+            savedFlag === 'theme' ? (
+              <span className="font-mono text-xs text-[var(--success)] flex items-center gap-1">
+                <Check className="w-3.5 h-3.5" /> Applied
+              </span>
+            ) : null
+          }
+        >
+          <div className="max-w-sm space-y-2">
+            <Segmented
+              value={theme}
+              onChange={applyTheme}
+              options={[
+                { value: 'dark', label: 'Dark (Obsidian)' },
+                { value: 'light', label: 'Light (Paper)' },
+              ]}
+            />
+            <p className="font-mono text-[11px] text-[var(--muted-fg)] flex items-center gap-1.5">
+              {theme === 'dark' ? <Moon className="w-3 h-3" /> : <Sun className="w-3 h-3" />}
+              Saved locally in browser storage (`uh-theme`).
+            </p>
+          </div>
+        </WorkbenchSection>
+
+        {/* JSONBin Cloud */}
+        <WorkbenchSection
+          title="JSONBin.io Cloud Key (Optional for Large Text / Log Share)"
+          right={
+            savedFlag === 'jsonbin' ? (
+              <span className="font-mono text-xs text-[var(--success)] flex items-center gap-1">
+                <Check className="w-3.5 h-3.5" /> Saved
+              </span>
+            ) : null
+          }
+        >
+          <div className="max-w-xl space-y-3">
+            <p className="text-xs text-[var(--muted-fg)]">
+              Text Share and Log Share work immediately without any API key using compressed `#hash` links. Add a free JSONBin Master Key only if you want cloud-hosted bins for very large payloads.
+            </p>
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-[var(--primary)] shrink-0" />
+              <input
+                type="password"
+                className="wb-input font-mono text-xs"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder="$2a$10$..."
+              />
+            </div>
+            <div className="flex gap-2">
+              <button type="button" className="wb-btn-primary" onClick={saveJsonBin}>
+                Save JSONBin Key
+              </button>
+              {apiKey && (
+                <button type="button" className="wb-btn" onClick={clearJsonBin}>
+                  Clear
+                </button>
+              )}
             </div>
           </div>
+        </WorkbenchSection>
 
-          <div className="space-y-4">
-            <div className="space-y-1.5">
-              <label className="text-sm text-[var(--muted-text)] block">withoutBG API Key (Optional)</label>
+        {/* withoutBG */}
+        <WorkbenchSection
+          title="withoutBG Cloud / Custom Inference (Optional)"
+          right={
+            savedFlag === 'withoutbg' ? (
+              <span className="font-mono text-xs text-[var(--success)] flex items-center gap-1">
+                <Check className="w-3.5 h-3.5" /> Saved
+              </span>
+            ) : null
+          }
+        >
+          <div className="max-w-xl space-y-3">
+            <p className="text-xs text-[var(--muted-fg)] flex items-center gap-1.5">
+              <Scissors className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+              Background Remover runs in-browser via ONNX WASM by default. Configure an API key or custom server endpoint below to override it.
+            </p>
+            <div className="space-y-2">
+              <label className="font-mono text-[11px] text-[var(--muted-fg)] block">
+                withoutBG API Key
+              </label>
               <input
-                className="input-field font-mono text-sm"
                 type="password"
+                className="wb-input font-mono text-xs"
                 value={withoutBgKey}
                 onChange={(e) => setWithoutBgKey(e.target.value)}
                 placeholder="sk_withoutbg_..."
               />
             </div>
-
-            <div className="space-y-1.5">
-              <label className="text-sm text-[var(--muted-text)] block">
-                Custom Inference Endpoint (Optional)
+            <div className="space-y-2">
+              <label className="font-mono text-[11px] text-[var(--muted-fg)] block">
+                Custom Inference Endpoint
               </label>
               <input
-                className="input-field font-mono text-sm"
                 type="text"
+                className="wb-input font-mono text-xs"
                 value={withoutBgEndpoint}
                 onChange={(e) => setWithoutBgEndpoint(e.target.value)}
-                placeholder="http://localhost:8000/v1/removebg or https://your-server.hf.space"
+                placeholder="http://localhost:8000/v1/removebg"
               />
-              <p className="text-xs text-[var(--muted-text)]">
-                Leave blank to use official withoutBG Cloud API or default In-Browser Open Weights.
-              </p>
             </div>
-
-            <div className="flex gap-3">
-              <button className="btn-primary px-6" onClick={saveWithoutBg}>
-                {withoutBgSaved ? '✓ Saved!' : 'Save withoutBG Config'}
+            <div className="flex gap-2">
+              <button type="button" className="wb-btn-primary" onClick={saveWithoutBg}>
+                Save withoutBG Config
               </button>
               {(withoutBgKey || withoutBgEndpoint) && (
-                <button
-                  className="btn-secondary px-6 text-red-400 hover:text-red-300"
-                  onClick={clearWithoutBg}
-                >
+                <button type="button" className="wb-btn" onClick={clearWithoutBg}>
                   Clear
                 </button>
               )}
             </div>
           </div>
-        </div>
+        </WorkbenchSection>
 
-        {/* JSONBin API Key */}
-        <div className="tool-card p-6 space-y-4">
-          <div className="flex items-center gap-3">
-            <span className="text-2xl">🔑</span>
-            <div>
-              <h2 className="font-semibold text-white">JSONBin.io API Key (Optional)</h2>
-              <p className="text-sm text-[var(--muted-text)]">Used for custom Text Share and Log Share storage</p>
-            </div>
+        {/* Local Storage */}
+        <WorkbenchSection
+          title="Local Data & Drafts"
+          right={
+            savedFlag === 'drafts' ? (
+              <span className="font-mono text-xs text-[var(--success)] flex items-center gap-1">
+                <Check className="w-3.5 h-3.5" /> Cleared
+              </span>
+            ) : null
+          }
+        >
+          <div className="max-w-xl space-y-3">
+            <p className="text-xs text-[var(--muted-fg)]">
+              Remove locally saved scratchpad notes, editor drafts, and short-link history from this browser.
+            </p>
+            <button type="button" className="wb-btn" onClick={clearLocalDrafts}>
+              <Trash2 className="w-3.5 h-3.5 text-[var(--primary)]" />
+              Clear Local Drafts &amp; History
+            </button>
           </div>
-
-          <div className="space-y-3">
-            <label className="text-sm text-[var(--muted-text)] block">API Key (Master Key)</label>
-            <input
-              className="input-field font-mono text-sm"
-              type="password"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="$2b$10$..."
-            />
-            <div className="flex gap-3">
-              <button className="btn-primary px-6" onClick={saveJsonBin}>
-                {saved ? '✓ Saved!' : 'Save Key'}
-              </button>
-              {apiKey && (
-                <button
-                  className="btn-secondary px-6 text-red-400 hover:text-red-300"
-                  onClick={clearJsonBin}
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Privacy Note */}
-        <div className="tool-card p-6 space-y-3">
-          <div className="flex items-center gap-3">
-            <span className="text-2xl">🔒</span>
-            <h2 className="font-semibold text-white">Privacy & On-Device Processing</h2>
-          </div>
-          <div className="space-y-2 text-sm text-[var(--muted-text)]">
-            {[
-              ['Background Remover', 'Runs on withoutBG Open-Weights (In-Browser) or via your withoutBG server.'],
-              ['URL Shortener', '100% Self-Hosted & Local Redirect Gateway on your domain.'],
-              ['PDF Tools', 'All PDF processing is client-side. Files never leave your device.'],
-              ['QR Code', 'Generated and decoded locally. No server involved.'],
-              ['Color Picker', 'Fully client-side. No data sent anywhere.'],
-              ['Image Compressor & Converter', 'Client-side only. Your images stay private.'],
-            ].map(([tool, desc]) => (
-              <div key={tool} className="flex gap-3">
-                <span className="text-green-400 mt-0.5">✓</span>
-                <div>
-                  <strong className="text-[var(--foreground)]">{tool}:</strong> {desc}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+        </WorkbenchSection>
       </div>
-    </ToolPageWrapper>
+    </WorkbenchFrame>
   );
 }
