@@ -52,8 +52,8 @@ interface MupdfModule {
 let cachedMupdf: Promise<MupdfModule> | null = null;
 
 function getBasePath(): string {
-  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/Mightycgm-Utility')) {
-    return '/Mightycgm-Utility';
+  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/Xeroc-Utility')) {
+    return '/Xeroc-Utility';
   }
   return '';
 }

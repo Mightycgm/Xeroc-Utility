@@ -196,7 +196,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             <span>Settings</span>
           </Link>
           <a
-            href="https://github.com/Mightycgm/Mightycgm-Utility"
+            href="https://github.com/Mightycgm/Xeroc-Utility"
             target="_blank"
             rel="noopener noreferrer"
             className="flex items-center justify-center gap-1.5 py-2.5 font-mono text-xs text-[var(--muted-fg)] hover:bg-[var(--muted)] hover:text-[var(--fg)] transition-colors"

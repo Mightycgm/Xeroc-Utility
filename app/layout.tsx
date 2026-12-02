@@ -4,19 +4,19 @@ import AppShell from '@/components/layout/AppShell';
 
 export const metadata: Metadata = {
   title: {
-    default: 'UtilityHub by Mightycgm — 56 Privacy-First Tools',
+    default: 'UtilityHub by Xeroc — 56 Privacy-First Tools',
     template: '%s | UtilityHub',
   },
   description:
-    'UtilityHub by Mightycgm: 56 local-first browser tools for Colour, Images, Audio/Video, PDF, Typography, Dev Tools, QR/Barcodes, and Calculators.',
-  authors: [{ name: 'Mightycgm' }],
-  creator: 'Mightycgm',
+    'UtilityHub by Xeroc: 56 local-first browser tools for Colour, Images, Audio/Video, PDF, Typography, Dev Tools, QR/Barcodes, and Calculators.',
+  authors: [{ name: 'Xeroc' }],
+  creator: 'Xeroc',
   openGraph: {
     type: 'website',
     locale: 'en_US',
-    url: 'https://mightycgm.github.io/Mightycgm-Utility',
+    url: 'https://mightycgm.github.io/Xeroc-Utility',
     siteName: 'UtilityHub',
-    title: 'UtilityHub by Mightycgm — 56 Privacy-First Tools',
+    title: 'UtilityHub by Xeroc — 56 Privacy-First Tools',
     description: '56 local-first browser tools running completely client-side.',
   },
   robots: {

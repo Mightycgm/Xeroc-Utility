@@ -49,7 +49,7 @@ export default function HomePage() {
         <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
           <div>
             <h1 className="font-mono text-2xl md:text-3xl font-bold tracking-tight text-[var(--fg)]">
-              UtilityHub <span className="text-[var(--primary)]">by Mightycgm</span>
+              UtilityHub <span className="text-[var(--primary)]">by Xeroc</span>
             </h1>
             <p className="text-sm text-[var(--muted-fg)] mt-1">
               {ALL_TOOLS.length} browser-only tools across {TOOL_CATEGORIES.length} workbenches. Zero logins, zero uploads.

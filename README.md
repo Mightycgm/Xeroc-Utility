@@ -1,8 +1,8 @@
-# ⚡ UtilityHub by Mightycgm
+# ⚡ UtilityHub by Xeroc
 
 A collection of **56 local-first, privacy-first browser tools** built with **Next.js 16 + React 19 + TypeScript + Tailwind v4**, designed with an **Industrial Workbench ("Dense / Flush / Hairline")** UI and deployed statically on GitHub Pages.
 
-**Live:** [https://mightycgm.github.io/Mightycgm-Utility](https://mightycgm.github.io/Mightycgm-Utility)
+**Live:** [https://mightycgm.github.io/Xeroc-Utility](https://mightycgm.github.io/Xeroc-Utility)
 
 ---
 
