@@ -29,10 +29,11 @@ import {
 import {
   canvasToIcnsBlob,
   canvasToJxlBlob,
+  canvasToSquooshBlob,
   canvasToTiffBlob,
 } from '@/lib/engines/jxl-tiff';
 
-type TargetFormat = 'png' | 'jpeg' | 'webp' | 'jxl' | 'gif' | 'bmp' | 'tiff' | 'ico' | 'icns';
+type TargetFormat = 'png' | 'jpeg' | 'webp' | 'avif' | 'jxl' | 'gif' | 'bmp' | 'tiff' | 'ico' | 'icns';
 type ResizeMode = 'original' | 'dimensions' | 'scale';
 type BgFill = 'transparent' | 'white' | 'black';
 
@@ -49,6 +50,7 @@ const FORMATS: FormatSpec[] = [
   { id: 'png', label: 'PNG', ext: 'png', mime: 'image/png', lossy: false, opaque: false },
   { id: 'jpeg', label: 'JPEG', ext: 'jpg', mime: 'image/jpeg', lossy: true, opaque: true },
   { id: 'webp', label: 'WebP', ext: 'webp', mime: 'image/webp', lossy: true, opaque: false },
+  { id: 'avif', label: 'AVIF', ext: 'avif', mime: 'image/avif', lossy: true, opaque: false },
   { id: 'jxl', label: 'JXL', ext: 'jxl', mime: 'image/jxl', lossy: true, opaque: false },
   { id: 'gif', label: 'GIF', ext: 'gif', mime: 'image/gif', lossy: false, opaque: false },
   { id: 'bmp', label: 'BMP', ext: 'bmp', mime: 'image/bmp', lossy: false, opaque: true },
@@ -207,6 +209,26 @@ export default function ImageConverterTool() {
         blob = canvasToTiffBlob(canvas);
       } else if (format === 'jxl') {
         blob = await canvasToJxlBlob(canvas, Math.round(quality * 100));
+      } else if (format === 'avif') {
+        blob = await canvasToSquooshBlob(canvas, 'avif', Math.round(quality * 100));
+      } else if (format === 'jpeg') {
+        try {
+          blob = await canvasToSquooshBlob(canvas, 'mozjpeg', Math.round(quality * 100));
+        } catch {
+          blob = await canvasToBlob(canvas, spec.mime, quality);
+        }
+      } else if (format === 'png') {
+        try {
+          blob = await canvasToSquooshBlob(canvas, 'oxipng', 100);
+        } catch {
+          blob = await canvasToBlob(canvas, spec.mime);
+        }
+      } else if (format === 'webp') {
+        try {
+          blob = await canvasToSquooshBlob(canvas, 'webp', Math.round(quality * 100));
+        } catch {
+          blob = await canvasToBlob(canvas, spec.mime, quality);
+        }
       } else if (format === 'gif') {
         blob = await canvasToGifBlob(canvas);
       } else {

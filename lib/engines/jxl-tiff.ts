@@ -158,3 +158,71 @@ export async function canvasToJxlBlob(canvas: HTMLCanvasElement, quality = 85): 
   if (!result) throw new Error('JXL encoding failed');
   return new Blob([new Uint8Array(result)], { type: 'image/jxl' });
 }
+
+// Squoosh WASM Worker encoders (AVIF, MozJPEG, WebP, OxiPNG)
+export type SquooshFormat = 'avif' | 'mozjpeg' | 'webp' | 'oxipng';
+
+let compressWorker: Worker | null = null;
+let compressSeq = 0;
+const compressPending = new Map<
+  number,
+  { resolve: (b: Blob) => void; reject: (e: Error) => void }
+>();
+
+function getCompressWorker(): Worker {
+  if (!compressWorker) {
+    const base = getBasePath();
+    compressWorker = new Worker(`${base}/compress/compress-worker.js`, { type: 'module' });
+    compressWorker.onmessage = (event: MessageEvent) => {
+      const { id, ok, bytes, mime, error } = event.data as {
+        id: number;
+        ok: boolean;
+        bytes?: Uint8Array<ArrayBuffer>;
+        mime?: string;
+        error?: string;
+      };
+      const p = compressPending.get(id);
+      if (!p) return;
+      compressPending.delete(id);
+      if (ok && bytes && mime) p.resolve(new Blob([bytes], { type: mime }));
+      else p.reject(new Error(error ?? 'WASM compression failed'));
+    };
+    compressWorker.onerror = (ev) => {
+      for (const p of compressPending.values()) {
+        p.reject(new Error(ev.message || 'Compression worker error'));
+      }
+      compressPending.clear();
+      compressWorker?.terminate();
+      compressWorker = null;
+    };
+  }
+  return compressWorker;
+}
+
+export function canvasToSquooshBlob(
+  canvas: HTMLCanvasElement,
+  format: SquooshFormat,
+  quality = 80
+): Promise<Blob> {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return Promise.reject(new Error('Could not acquire 2D canvas context'));
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const w = getCompressWorker();
+  const id = ++compressSeq;
+  return new Promise<Blob>((resolve, reject) => {
+    compressPending.set(id, { resolve, reject });
+    const copy = new Uint8ClampedArray(imageData.data);
+    w.postMessage(
+      {
+        id,
+        format,
+        data: copy,
+        width: imageData.width,
+        height: imageData.height,
+        quality: Math.max(1, Math.min(100, Math.round(quality))),
+        level: 2,
+      },
+      [copy.buffer]
+    );
+  });
+}

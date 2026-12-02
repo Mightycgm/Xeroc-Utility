@@ -51,6 +51,27 @@ export default function PasswordGennyTool() {
   const [capitaliseFirst, setCapitaliseFirst] = useState(true);
   const [trailingDigit, setTrailingDigit] = useState(true);
 
+  // EFF 7,776-word list (loaded async with PASSPHRASE_WORDS fallback)
+  const [effWords, setEffWords] = useState<readonly string[]>(PASSPHRASE_WORDS);
+
+  useEffect(() => {
+    const base =
+      typeof window !== 'undefined' && window.location.pathname.startsWith('/Xeroc-Utility')
+        ? '/Xeroc-Utility'
+        : '';
+    fetch(`${base}/data/eff-large-wordlist.txt`)
+      .then((r) => (r.ok ? r.text() : ''))
+      .then((txt) => {
+        if (!txt) return;
+        const parsed = txt
+          .split(/\r?\n/)
+          .map((l) => l.trim().split(/\s+/).pop() || '')
+          .filter((w) => w.length >= 3);
+        if (parsed.length > 1000) setEffWords(parsed);
+      })
+      .catch(() => {});
+  }, []);
+
   // Bulk & output
   const [bulkCount, setBulkCount] = useState(8);
   const [results, setResults] = useState<string[]>([]);
@@ -73,8 +94,8 @@ export default function PasswordGennyTool() {
     if (mode === 'password') {
       return passwordEntropy(length, charsetPool.length);
     }
-    return passphraseEntropy(wordCount, PASSPHRASE_WORDS.length, trailingDigit);
-  }, [mode, length, charsetPool.length, wordCount, trailingDigit]);
+    return passphraseEntropy(wordCount, effWords.length, trailingDigit);
+  }, [mode, length, charsetPool.length, wordCount, trailingDigit, effWords.length]);
 
   const strength = useMemo(() => strengthBand(entropyBits), [entropyBits]);
   const crackTime = useMemo(() => estimateCrackTime(entropyBits), [entropyBits]);
@@ -100,14 +121,28 @@ export default function PasswordGennyTool() {
       }
     } else {
       for (let i = 0; i < bulkCount; i++) {
-        out.push(
-          buildPassphrase({
-            words: wordCount,
-            separator,
-            capitaliseFirst,
-            trailingDigit,
-          }),
-        );
+        if (effWords.length > 1000) {
+          const picked: string[] = [];
+          const arr = new Uint32Array(wordCount + 1);
+          crypto.getRandomValues(arr);
+          for (let j = 0; j < wordCount; j++) {
+            let w = effWords[arr[j] % effWords.length];
+            if (capitaliseFirst) w = w[0].toUpperCase() + w.slice(1);
+            picked.push(w);
+          }
+          let phrase = picked.join(separator);
+          if (trailingDigit) phrase += String(arr[wordCount] % 10);
+          out.push(phrase);
+        } else {
+          out.push(
+            buildPassphrase({
+              words: wordCount,
+              separator,
+              capitaliseFirst,
+              trailingDigit,
+            }),
+          );
+        }
       }
     }
     setResults(out);
@@ -125,6 +160,7 @@ export default function PasswordGennyTool() {
     separator,
     capitaliseFirst,
     trailingDigit,
+    effWords,
   ]);
 
   useEffect(() => {
