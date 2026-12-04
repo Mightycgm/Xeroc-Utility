@@ -1,41 +1,150 @@
 /**
  * Xeroc UtilityHub — Link Checker Backend (Cloudflare Worker)
  *
- * Zero-dependency ES Module ready to copy-paste into Cloudflare Dashboard:
- *   Compute -> Workers & Pages -> Create -> Start with Hello World! -> Edit Code -> Paste -> Deploy
+ * Security Hardened (following cloudflare/security-audit-skill):
+ *  - Strict Origin allowlist + Vary: Origin (prevents third-party quota drain & cache poisoning)
+ *  - Per-IP rate limiting via trusted CF-Connecting-IP (12 req / 60s)
+ *  - Edge Cache via caches.default (20 min TTL, keyed on normalized URL, CORS headers attached post-cache)
+ *  - Streaming HTML body read capped at 64 KB (prevents Worker OOM on large/malicious streams)
+ *  - Expanded SSRF protection (IPv4/IPv6 private, CGNAT 100.64/10, IPv4-mapped IPv6, metadata hosts, userinfo)
+ *  - Safe URL length cap (2048 chars) and strict http/https scheme validation
  *
  * Optional Secrets (Settings -> Variables and Secrets -> Add):
- *   - URLSCAN_API_KEY    (Free at https://urlscan.io/user/profile/ — enables live screenshots + full DOM/IP/TLS scans)
- *   - VIRUSTOTAL_API_KEY (Free at https://www.virustotal.com/gui/my-apikey — enables 70+ AV engine malware/phishing verdicts)
+ *   - URLSCAN_API_KEY    (Free at https://urlscan.io/user/profile/)
+ *   - VIRUSTOTAL_API_KEY (Free at https://www.virustotal.com/gui/my-apikey)
  */
-
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Content-Type': 'application/json; charset=utf-8',
-};
 
 const BROWSER_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1';
 
-function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), { status, headers: CORS_HEADERS });
+const MAX_URL_LENGTH = 2048;
+const MAX_HTML_BYTES = 65536; // 64 KB hard streaming cap
+const CACHE_TTL_SECONDS = 1200; // 20 minutes
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQ = 12;
+
+// Isolate-level sliding window rate limiter (bounded cardinality to prevent memory growth)
+const ipRateMap = new Map();
+const MAX_TRACKED_IPS = 2000;
+
+function isAllowedOrigin(origin) {
+  if (!origin) return true; // Same-origin or non-browser client
+  try {
+    const u = new URL(origin);
+    const h = u.hostname.toLowerCase();
+    if (h === 'mightycgm.github.io') return u.protocol === 'https:';
+    if (h.endsWith('.workers.dev') && h.startsWith('xeroc-')) return u.protocol === 'https:';
+    if (h.endsWith('.pages.dev') && h.startsWith('xeroc-')) return u.protocol === 'https:';
+    if (h === 'localhost' || h === '127.0.0.1') return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
-function isPrivateOrLocalHost(hostname) {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) {
+function buildSecurityHeaders(origin) {
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    Vary: 'Origin',
+  };
+  if (origin && isAllowedOrigin(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+  }
+  return headers;
+}
+
+function jsonResponse(data, status = 200, origin = '', extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...buildSecurityHeaders(origin), ...extraHeaders },
+  });
+}
+
+function checkRateLimit(ip) {
+  const now = Date.now();
+  if (ipRateMap.size > MAX_TRACKED_IPS) {
+    // Evict stale entries to keep memory bounded
+    for (const [k, v] of ipRateMap.entries()) {
+      if (now - v.windowStart > RATE_LIMIT_WINDOW_MS) ipRateMap.delete(k);
+    }
+    if (ipRateMap.size > MAX_TRACKED_IPS) ipRateMap.clear();
+  }
+
+  const entry = ipRateMap.get(ip);
+  if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
+    ipRateMap.set(ip, { count: 1, windowStart: now });
+    return { allowed: true, remaining: RATE_LIMIT_MAX_REQ - 1, retryAfter: 0 };
+  }
+
+  if (entry.count >= RATE_LIMIT_MAX_REQ) {
+    const retryAfter = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - (now - entry.windowStart)) / 1000));
+    return { allowed: false, remaining: 0, retryAfter };
+  }
+
+  entry.count += 1;
+  return { allowed: true, remaining: RATE_LIMIT_MAX_REQ - entry.count, retryAfter: 0 };
+}
+
+function isPrivateOrBlockedHost(hostname) {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h) return true;
+
+  // Localhost, internal, and cloud metadata hostnames
+  if (
+    h === 'localhost' ||
+    h === '::1' ||
+    h === '::' ||
+    h === '0.0.0.0' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h.endsWith('.localhost') ||
+    h === 'metadata.google.internal' ||
+    h === 'metadata.goog'
+  ) {
     return true;
   }
+
+  // IPv6 private / link-local / ULA / IPv4-mapped ranges
+  if (h.includes(':')) {
+    if (
+      h.startsWith('fc') ||
+      h.startsWith('fd') ||
+      h.startsWith('fe8') ||
+      h.startsWith('fe9') ||
+      h.startsWith('fea') ||
+      h.startsWith('feb') ||
+      h.startsWith('::ffff:') ||
+      h.startsWith('0:0:0:0:0:ffff:')
+    ) {
+      return true;
+    }
+  }
+
+  // IPv4 private, loopback, link-local, CGNAT (100.64.0.0/10), multicast/reserved
   const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!m) return false;
-  const [a, b] = [Number(m[1]), Number(m[2])];
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a === 169 && b === 254) return true; // Link-local / AWS metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark
+  }
+
   return false;
+}
+
+function isSafeOutboundUrl(parsed) {
+  if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.href.length > MAX_URL_LENGTH) return false;
+  if (isPrivateOrBlockedHost(parsed.hostname)) return false;
+  return true;
 }
 
 function decodeHtmlEntities(str) {
@@ -49,15 +158,18 @@ function decodeHtmlEntities(str) {
 }
 
 function extractMetaRefresh(html, baseUrl) {
-  const match = html.match(
-    /<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["'][^"']*url\s*=\s*([^"'\s>]+)/i
-  ) || html.match(
-    /<meta[^>]+content\s*=\s*["'][^"']*url\s*=\s*([^"'\s>]+)[^>]+http-equiv\s*=\s*["']?refresh["']?/i
-  );
+  const match =
+    html.match(
+      /<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["'][^"']*url\s*=\s*([^"'\s>]+)/i
+    ) ||
+    html.match(
+      /<meta[^>]+content\s*=\s*["'][^"']*url\s*=\s*([^"'\s>]+)[^>]+http-equiv\s*=\s*["']?refresh["']?/i
+    );
   if (!match || !match[1]) return null;
   try {
     const raw = decodeHtmlEntities(match[1].replace(/^['"]|['"]$/g, ''));
-    return new URL(raw, baseUrl).href;
+    const next = new URL(raw, baseUrl);
+    return isSafeOutboundUrl(next) ? next.href : null;
   } catch {
     return null;
   }
@@ -72,7 +184,8 @@ function extractJsRedirect(html, baseUrl) {
     const m = html.match(re);
     if (m && m[1]) {
       try {
-        return new URL(decodeHtmlEntities(m[1]), baseUrl).href;
+        const next = new URL(decodeHtmlEntities(m[1]), baseUrl);
+        return isSafeOutboundUrl(next) ? next.href : null;
       } catch {
         // ignore
       }
@@ -96,7 +209,8 @@ function extractHtmlMeta(html, baseUrl) {
   let ogImage;
   if (ogImgMatch?.[1]) {
     try {
-      ogImage = new URL(decodeHtmlEntities(ogImgMatch[1]), baseUrl).href;
+      const imgUrl = new URL(decodeHtmlEntities(ogImgMatch[1]), baseUrl);
+      if (['http:', 'https:'].includes(imgUrl.protocol)) ogImage = imgUrl.href;
     } catch {
       // ignore
     }
@@ -108,6 +222,38 @@ function extractHtmlMeta(html, baseUrl) {
     ogImage,
     robots: robotsMatch?.[1] ? robotsMatch[1].trim() : undefined,
   };
+}
+
+async function readBoundedText(response, maxBytes = MAX_HTML_BYTES) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let total = 0;
+  let result = '';
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - total;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      result += decoder.decode(slice, { stream: true });
+      total += slice.byteLength;
+      if (total >= maxBytes) {
+        await reader.cancel();
+        break;
+      }
+    }
+    result += decoder.decode();
+    return result;
+  } catch {
+    return result;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 async function fetchTimeout(url, init = {}, ms = 6500) {
@@ -138,7 +284,7 @@ async function traceRedirects(startUrl) {
     } catch {
       break;
     }
-    if (!['http:', 'https:'].includes(parsed.protocol) || isPrivateOrLocalHost(parsed.hostname)) {
+    if (!isSafeOutboundUrl(parsed)) {
       break;
     }
     if (parsed.searchParams.get('openExternalBrowser') === '1') {
@@ -177,6 +323,11 @@ async function traceRedirects(startUrl) {
     // 1. HTTP 3xx redirect
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore
+      }
       hops.push({
         step: hops.length + 1,
         url: current,
@@ -187,22 +338,25 @@ async function traceRedirects(startUrl) {
       });
       if (!loc) break;
       try {
-        current = new URL(loc, current).href;
+        const nextUrl = new URL(loc, current);
+        if (!isSafeOutboundUrl(nextUrl)) break;
+        current = nextUrl.href;
         continue;
       } catch {
         break;
       }
     }
 
-    // 2. HTML body check for meta-refresh or JS redirect (read up to 96 KB)
+    // 2. Bounded streaming HTML read (max 64 KB) for meta-refresh or JS redirect
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     let html = '';
     if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+      html = await readBoundedText(res, MAX_HTML_BYTES);
+    } else {
       try {
-        const text = await res.text();
-        html = text.slice(0, 98304);
+        await res.body?.cancel();
       } catch {
-        html = '';
+        // ignore
       }
     }
 
@@ -279,9 +433,9 @@ async function queryVirusTotal(urlsToCheck, domainsToCheck, apiKey) {
     if (scoreA > scoreB) best = candidate;
   };
 
-  // Query URL reports & domain reports in parallel
+  // Cap fan-out to at most 2 URLs + 2 domains
   const tasks = [];
-  for (const u of [...new Set(urlsToCheck)]) {
+  for (const u of [...new Set(urlsToCheck)].slice(0, 2)) {
     const id = toBase64Url(u);
     tasks.push(
       fetchTimeout(`https://www.virustotal.com/api/v3/urls/${id}`, { headers }, 7000)
@@ -317,7 +471,7 @@ async function queryVirusTotal(urlsToCheck, domainsToCheck, apiKey) {
     );
   }
 
-  for (const d of [...new Set(domainsToCheck)]) {
+  for (const d of [...new Set(domainsToCheck)].slice(0, 2)) {
     tasks.push(
       fetchTimeout(`https://www.virustotal.com/api/v3/domains/${encodeURIComponent(d)}`, { headers }, 7000)
         .then(async (r) => {
@@ -358,7 +512,7 @@ async function queryVirusTotal(urlsToCheck, domainsToCheck, apiKey) {
 }
 
 async function queryUrlhaus(domains) {
-  for (const host of [...new Set(domains)]) {
+  for (const host of [...new Set(domains)].slice(0, 2)) {
     try {
       const form = new URLSearchParams({ host });
       const res = await fetchTimeout(
@@ -388,7 +542,6 @@ async function queryUrlhaus(domains) {
 }
 
 async function queryUrlscan(targetUrl, finalHost, apiKey) {
-  // Mode 1: Submit a fresh unlisted scan if URLSCAN_API_KEY is configured
   if (apiKey) {
     try {
       const submitRes = await fetchTimeout(
@@ -408,7 +561,6 @@ async function queryUrlscan(targetUrl, finalHost, apiKey) {
         const sub = await submitRes.json();
         const uuid = sub.uuid;
         if (uuid) {
-          // Poll up to 5 times (~13s total) for the completed scan result
           for (let attempt = 0; attempt < 5; attempt++) {
             await new Promise((r) => setTimeout(r, attempt === 0 ? 3500 : 2500));
             const pollRes = await fetchTimeout(
@@ -458,7 +610,6 @@ async function queryUrlscan(targetUrl, finalHost, apiKey) {
     }
   }
 
-  // Mode 2: Free public search fallback (no API key required)
   try {
     const searchRes = await fetchTimeout(
       `https://urlscan.io/api/v1/search/?q=domain:${encodeURIComponent(finalHost)}&size=1`,
@@ -492,54 +643,101 @@ async function queryUrlscan(targetUrl, finalHost, apiKey) {
 }
 
 export default {
-  async fetch(request, env) {
-    if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
-    }
-
+  async fetch(request, env, ctx) {
+    const origin = request.headers.get('Origin') || '';
     const reqUrl = new URL(request.url);
     const path = reqUrl.pathname.replace(/\/+$/, '') || '/';
 
+    if (request.method === 'OPTIONS') {
+      if (origin && !isAllowedOrigin(origin)) {
+        return new Response(null, { status: 403 });
+      }
+      return new Response(null, { status: 204, headers: buildSecurityHeaders(origin) });
+    }
+
     if (path === '/health' || path === '/api/health' || (!env.ASSETS && path === '/')) {
-      return jsonResponse({
-        ok: true,
-        service: 'xeroc-link-checker-worker',
-        capabilities: {
-          redirectUnwrapper: true,
-          urlhaus: true,
-          urlscanSubmit: Boolean(env.URLSCAN_API_KEY),
-          urlscanSearch: true,
-          virustotal: Boolean(env.VIRUSTOTAL_API_KEY),
+      return jsonResponse(
+        {
+          ok: true,
+          service: 'xeroc-link-checker-worker',
+          capabilities: {
+            redirectUnwrapper: true,
+            urlhaus: true,
+            urlscanSubmit: Boolean(env.URLSCAN_API_KEY),
+            urlscanSearch: true,
+            virustotal: Boolean(env.VIRUSTOTAL_API_KEY),
+          },
         },
-      });
+        200,
+        origin
+      );
     }
 
     if (path === '/scan' || path === '/api/scan') {
+      // 1. Enforce Origin allowlist for browser requests
+      if (origin && !isAllowedOrigin(origin)) {
+        return jsonResponse({ error: 'Origin not allowed' }, 403, '');
+      }
+
+      // 2. Per-IP rate limit using trusted Cloudflare CF-Connecting-IP header
+      const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+      const rl = checkRateLimit(clientIp);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: 'Rate limit exceeded. Please wait before scanning again.' },
+          429,
+          origin,
+          { 'Retry-After': String(rl.retryAfter) }
+        );
+      }
+
+      // 3. Parse & validate target URL
       let targetUrl = reqUrl.searchParams.get('url') || '';
       if (!targetUrl && request.method === 'POST') {
         try {
-          const body = await request.json();
-          targetUrl = body?.url || '';
+          const rawBody = await readBoundedText(request, 4096);
+          const body = JSON.parse(rawBody);
+          targetUrl = typeof body?.url === 'string' ? body.url : '';
         } catch {
           // ignore
         }
       }
 
-      if (!targetUrl) {
-        return jsonResponse({ error: 'Missing ?url= parameter' }, 400);
+      if (!targetUrl || targetUrl.length > MAX_URL_LENGTH) {
+        return jsonResponse({ error: 'Missing or overly long ?url= parameter' }, 400, origin);
       }
 
       let parsed;
       try {
         parsed = new URL(/^https?:\/\//i.test(targetUrl) ? targetUrl : `https://${targetUrl}`);
       } catch {
-        return jsonResponse({ error: 'Invalid URL' }, 400);
+        return jsonResponse({ error: 'Invalid URL' }, 400, origin);
       }
 
-      if (!['http:', 'https:'].includes(parsed.protocol) || isPrivateOrLocalHost(parsed.hostname)) {
-        return jsonResponse({ error: 'Blocked private or unsupported URL' }, 400);
+      if (!isSafeOutboundUrl(parsed)) {
+        return jsonResponse({ error: 'Blocked private, local, or unsupported URL' }, 400, origin);
       }
 
+      // 4. Edge Cache lookup (keyed strictly on normalized target URL, without Origin header to prevent cache poisoning)
+      const cacheKeyUrl = new URL(`https://cache.xeroc-utility.internal/v1/scan?url=${encodeURIComponent(parsed.href)}`);
+      const cacheKey = new Request(cacheKeyUrl.toString(), { method: 'GET' });
+      const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
+
+      if (edgeCache) {
+        const cached = await edgeCache.match(cacheKey);
+        if (cached) {
+          const cachedBody = await cached.text();
+          return new Response(cachedBody, {
+            status: 200,
+            headers: {
+              ...buildSecurityHeaders(origin),
+              'X-Cache': 'HIT',
+            },
+          });
+        }
+      }
+
+      // 5. Execute bounded scan pipeline
       const trace = await traceRedirects(parsed.href);
       let finalHost = parsed.hostname.toLowerCase();
       try {
@@ -557,7 +755,7 @@ export default {
         queryUrlscan(parsed.href, finalHost, env.URLSCAN_API_KEY),
       ]);
 
-      return jsonResponse({
+      const payload = {
         ok: true,
         submittedUrl: parsed.href,
         finalUrl: trace.finalUrl,
@@ -568,6 +766,28 @@ export default {
         virustotal,
         urlhaus,
         urlscan,
+      };
+
+      const bodyJson = JSON.stringify(payload);
+
+      // Store clean CORS-free response in Edge Cache for 20 minutes
+      if (edgeCache && ctx?.waitUntil) {
+        const cacheable = new Response(bodyJson, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': `public, max-age=${CACHE_TTL_SECONDS}`,
+          },
+        });
+        ctx.waitUntil(edgeCache.put(cacheKey, cacheable));
+      }
+
+      return new Response(bodyJson, {
+        status: 200,
+        headers: {
+          ...buildSecurityHeaders(origin),
+          'X-Cache': 'MISS',
+        },
       });
     }
 
@@ -575,6 +795,6 @@ export default {
       return env.ASSETS.fetch(request);
     }
 
-    return jsonResponse({ error: 'Not found. Use /api/health or /api/scan?url=...' }, 404);
+    return jsonResponse({ error: 'Not found. Use /api/health or /api/scan?url=...' }, 404, origin);
   },
 };

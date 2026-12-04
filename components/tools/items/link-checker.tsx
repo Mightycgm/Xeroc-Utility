@@ -738,7 +738,7 @@ export default function LinkCheckerTool() {
                         {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                         {copiedUrl ? 'Copied' : 'Copy URL'}
                       </button>
-                      {result.verdict === 'safe' && (
+                      {result.verdict === 'safe' && /^https?:\/\//i.test(result.finalUrl) && (
                         <a
                           href={result.finalUrl}
                           target="_blank"
