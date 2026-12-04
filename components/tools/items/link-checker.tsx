@@ -481,6 +481,37 @@ export default function LinkCheckerTool() {
 
                   <p className="text-xs text-[var(--fg)] leading-relaxed">{result.summary}</p>
 
+                  {result.cloakingDetected && (
+                    <div className="p-3 border border-amber-500/50 bg-amber-500/10 text-amber-300 font-mono text-[11px] space-y-2">
+                      <div className="flex items-start gap-2">
+                        <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        <span>
+                          <strong>Anti-Bot Cloaking / Hidden Destination:</strong> This page returned
+                          an Access Denied or empty metadata response to the preview scanner. Malicious
+                          redirectors often hide their real target from automated checkers.
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-2 pl-6">
+                        <a
+                          href="https://nordvpn.com/link-checker/"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="wb-btn px-2 py-1 text-[11px] inline-flex items-center gap-1"
+                        >
+                          Verify on NordVPN <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <a
+                          href={`https://www.virustotal.com/gui/search/${encodeURIComponent(result.finalUrl)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="wb-btn px-2 py-1 text-[11px] inline-flex items-center gap-1"
+                        >
+                          Verify on VirusTotal <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Final URL Action Row */}
                   <div className="pt-2 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0 flex-1 font-mono text-xs text-[var(--muted-fg)] truncate">
@@ -806,6 +837,10 @@ export default function LinkCheckerTool() {
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 </div>
+                <p className="text-[10px] font-mono text-[var(--muted-fg)] leading-relaxed">
+                  Client-side scan uses Cloudflare 1.1.1.2, RDAP, heuristics &amp; cloaking detection
+                  (not proprietary vendor databases). Always cross-check suspicious links.
+                </p>
               </div>
             )}
 

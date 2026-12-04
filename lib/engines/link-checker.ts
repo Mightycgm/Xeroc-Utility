@@ -58,6 +58,7 @@ export interface LinkAnalysisResult {
   preview: LinkPreviewData;
   initialIntel: DomainIntel | null;
   finalIntel: DomainIntel | null;
+  cloakingDetected?: boolean;
   scannedAt: string;
 }
 
@@ -463,13 +464,37 @@ function runHeuristicChecks(url: URL, prefix = ''): { checks: SecurityCheck[]; p
   }
 
   // 7. High-risk TLD
-  if (HIGH_RISK_TLDS.has(tld) && !isIpAddress(host)) {
-    penalty += 15;
+  const isHighRiskTld = HIGH_RISK_TLDS.has(tld) && !isIpAddress(host);
+  if (isHighRiskTld) {
+    penalty += 25;
     checks.push({
       id: `${prefix}-tld`,
       label: `${tag}High-Abuse TLD (.${tld})`,
       status: 'warn',
-      detail: `The ".${tld}" top-level domain has a higher statistical rate of phishing and spam campaigns.`,
+      detail: `The ".${tld}" top-level domain has a high statistical rate of phishing, malware redirectors, and spam campaigns.`,
+    });
+  }
+
+  // 7b. Unverified / Cloaked Redirector Pattern (e.g. to-link.click/ghqCtb)
+  const cleanPath = url.pathname.replace(/^\/+|\/+$/g, '');
+  const isOpaqueShortSlug =
+    /^[A-Za-z0-9_-]{4,12}$/.test(cleanPath) &&
+    (/[A-Z]/.test(cleanPath) || /\d/.test(cleanPath)) &&
+    /[a-z]/.test(cleanPath);
+  const looksLikeRedirectorHost =
+    /(^|[-.])(link|click|redir|redirect|goto|short|url|trk|track|jump|out|go)([-.]|$)/i.test(host);
+
+  if (
+    !SHORTENER_DOMAINS.has(host) &&
+    !SHORTENER_DOMAINS.has(regDomain) &&
+    ((isHighRiskTld && isOpaqueShortSlug) || (looksLikeRedirectorHost && isOpaqueShortSlug))
+  ) {
+    penalty += isHighRiskTld ? 35 : 22;
+    checks.push({
+      id: `${prefix}-unverified-redirector`,
+      label: `${tag}Unverified Redirector / Masked Short Link`,
+      status: isHighRiskTld ? 'fail' : 'warn',
+      detail: `"${host}/${cleanPath}" matches an unverified shortener or traffic redirector pattern that hides the real destination.`,
     });
   }
 
@@ -887,25 +912,69 @@ export async function analyzeLinkSafety(rawInput: string): Promise<LinkAnalysisR
     }
   }
 
+  // Evaluate Preview for Bot Cloaking / Access Denied / Hidden Destination
+  let cloakingDetected = false;
+  const activeHost = finalUrlObj.hostname.toLowerCase();
+  const activeTld = activeHost.split('.').pop() || '';
+  const activeIsHighRiskTld = HIGH_RISK_TLDS.has(activeTld) && !isIpAddress(activeHost);
+  const pathSlug = finalUrlObj.pathname.replace(/^\/+|\/+$/g, '');
+
+  const previewTitle = (preview.title || '').trim();
+  const previewDesc = (preview.description || '').trim();
+  const blockedTitlePattern =
+    /access denied|403 forbidden|forbidden|blocked|attention required|just a moment|verify you are human|bot detected|error 1020|unauthorized/i;
+
+  const isHttpBlocked =
+    typeof preview.statusCode === 'number' && [401, 403, 406, 451].includes(preview.statusCode);
+  const isTextBlocked = blockedTitlePattern.test(previewTitle) || blockedTitlePattern.test(previewDesc);
+  const isBareSlugEmptyPage =
+    preview.source === 'microlink' &&
+    !previewDesc &&
+    !preview.publisher &&
+    !preview.logoUrl &&
+    (!previewTitle ||
+      previewTitle === pathSlug ||
+      previewTitle.toLowerCase() === activeHost);
+
+  if (isHttpBlocked || isTextBlocked || (isBareSlugEmptyPage && (activeIsHighRiskTld || pathSlug.length > 0))) {
+    cloakingDetected = true;
+    const isSevereCloak =
+      activeIsHighRiskTld ||
+      checks.some((c) => c.id.includes('unverified-redirector') || c.id.includes('shortener'));
+    totalPenalty += isSevereCloak ? 30 : 18;
+    checks.unshift({
+      id: 'preview-cloaking',
+      label: 'Cloaked or Blocked Preview (Access Denied)',
+      status: isSevereCloak ? 'fail' : 'warn',
+      detail: isHttpBlocked || isTextBlocked
+        ? `Page blocked remote inspection (${preview.statusCode ? `HTTP ${preview.statusCode}` : 'Access Denied'}). Malicious redirectors often cloak or block scanners while redirecting normal browsers.`
+        : 'Page returned empty metadata / bare slug to the preview scanner — a common sign of anti-bot cloaking or hidden meta-refresh redirects.',
+    });
+  }
+
   const score = Math.max(0, Math.min(100, 100 - totalPenalty));
-  const hasCriticalFail = checks.some((c) => c.status === 'fail');
+  const failCount = checks.filter((c) => c.status === 'fail').length;
+  const warnCount = checks.filter((c) => c.status === 'warn').length;
 
   let verdict: VerdictLevel = 'safe';
   let headline = 'This link looks safe';
   let summary =
-    'No malware/phishing blocklist hits or structural phishing red flags were found. Still verify the destination domain before signing in.';
+    'No malware/phishing blocklist hits, cloaking tricks, or structural red flags were found. Still verify the destination domain before signing in.';
 
-  if (blockedByCf || score < 45) {
+  if (blockedByCf || score < 50 || failCount >= 2) {
     verdict = 'dangerous';
     headline = 'High Risk — Do Not Visit';
     summary = blockedByCf
       ? 'This domain is actively blocked by Cloudflare Security Threat Intelligence as malware or phishing.'
-      : 'Multiple high-risk phishing or spoofing indicators were detected. Avoid opening this link or entering credentials.';
-  } else if (hasCriticalFail || score < 78) {
+      : cloakingDetected
+      ? 'This link combines high-risk redirector/domain signals with anti-bot cloaking (blocking preview scanners). Do not open it — verify via NordVPN or VirusTotal first.'
+      : 'Multiple high-risk phishing, malware redirector, or spoofing indicators were detected. Avoid opening this link or entering credentials.';
+  } else if (failCount >= 1 || warnCount >= 1 || score < 85) {
     verdict = 'caution';
     headline = 'Suspicious — Proceed with Caution';
-    summary =
-      'One or more warning signals were detected (such as unencrypted HTTP, redirect masking, young domain age, or suspicious URL patterns). Inspect the preview and destination carefully.';
+    summary = cloakingDetected
+      ? 'The destination blocked or cloaked the remote preview scanner, so the true final page could not be verified safely. Cross-check with NordVPN or VirusTotal before visiting.'
+      : 'One or more warning signals were detected (such as a high-abuse TLD, unencrypted HTTP, redirect masking, or young domain age). Inspect carefully before opening.';
   }
 
   return {
@@ -921,6 +990,7 @@ export async function analyzeLinkSafety(rawInput: string): Promise<LinkAnalysisR
     preview,
     initialIntel,
     finalIntel,
+    cloakingDetected,
     scannedAt: nowIso,
   };
 }
