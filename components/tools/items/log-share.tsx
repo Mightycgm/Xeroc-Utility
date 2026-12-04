@@ -28,6 +28,7 @@ import { useCarryStore } from '@/lib/carry-store';
 import { downloadText } from '@/lib/download';
 import { JSONBIN_API_URL, LOG_LANGUAGES, type LogLanguage } from '@/lib/engines/dev';
 import { decodePayloadFromHash, encodePayloadToHash } from '@/lib/hash-share';
+import { checkKvHealth, createKvPaste, fetchKvPaste } from '@/lib/cf-kv-client';
 
 type ShareMode = 'instant' | 'cloud';
 type ViewTab = 'share' | 'view';
@@ -118,6 +119,7 @@ export default function LogShareTool() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
+  const [kvAvailable, setKvAvailable] = useState(false);
 
   // Retrieval state
   const [retrieveInput, setRetrieveInput] = useState('');
@@ -135,8 +137,11 @@ export default function LogShareTool() {
   const getApiKey = () =>
     typeof window !== 'undefined' ? localStorage.getItem('jsonbin_api_key') || '' : '';
 
-  const retrieveById = async (rawId: string) => {
-    const clean = rawId.includes('?id=')
+  const retrieveById = async (rawId: string, preferKv = false) => {
+    const isKvQuery = preferKv || rawId.includes('?kv=');
+    const clean = rawId.includes('?kv=')
+      ? rawId.split('?kv=')[1]?.split('#')[0]?.trim() || ''
+      : rawId.includes('?id=')
       ? rawId.split('?id=')[1]?.split('#')[0]?.trim() || ''
       : rawId.trim();
     if (!clean) return;
@@ -144,6 +149,23 @@ export default function LogShareTool() {
     setRetrieving(true);
     setError('');
     try {
+      if (isKvQuery || /^[a-z0-9]{8}$/i.test(clean)) {
+        const kvRec = await fetchKvPaste(clean);
+        if (kvRec) {
+          setRetrieved({
+            title: kvRec.title || 'Shared Log',
+            content: kvRec.content,
+            language: kvRec.lang || 'log',
+            createdAt: kvRec.createdAt,
+            source: 'jsonbin',
+          });
+          return;
+        }
+        if (isKvQuery) {
+          setError('Log paste not found, expired, or already burned after reading.');
+          return;
+        }
+      }
       const res = await axios.get(`${JSONBIN_API_URL}/${clean}/latest`);
       const rec = res.data?.record as {
         title?: string;
@@ -173,6 +195,8 @@ export default function LogShareTool() {
       setCode(carried);
     }
 
+    void checkKvHealth().then((h) => setKvAvailable(h.kvAvailable));
+
     const loadInitial = async () => {
       const hash = window.location.hash;
       if (hash && (hash.startsWith('#z=') || hash.startsWith('#b='))) {
@@ -191,12 +215,20 @@ export default function LogShareTool() {
       }
 
       const params = new URLSearchParams(window.location.search);
+      const kvId = params.get('kv');
+      if (kvId) {
+        setTab('view');
+        setMode('cloud');
+        setRetrieveInput(kvId);
+        await retrieveById(kvId, true);
+        return;
+      }
       const id = params.get('id');
       if (id) {
         setTab('view');
         setMode('cloud');
         setRetrieveInput(id);
-        await retrieveById(id);
+        await retrieveById(id, false);
       }
     };
 
@@ -239,10 +271,18 @@ export default function LogShareTool() {
         const fullUrl = `${window.location.origin}${window.location.pathname}#${hashFragment}`;
         window.history.replaceState(null, '', `#${hashFragment}`);
         setShareUrl(fullUrl);
+      } else if (kvAvailable) {
+        const created = await createKvPaste({
+          title: title.trim() || 'Log Share',
+          content: code,
+          lang: language,
+          ttl: 86400,
+        });
+        setShareUrl(`${window.location.origin}${window.location.pathname}?kv=${created.id}`);
       } else {
         const apiKey = getApiKey();
         if (!apiKey) {
-          setError('No JSONBin API key configured. Add one in Settings or switch to Instant Link.');
+          setError('Cloudflare KV (SHARE_KV) is not bound and no JSONBin API key is set. Switch to Instant Link or bind SHARE_KV.');
           setLoading(false);
           return;
         }

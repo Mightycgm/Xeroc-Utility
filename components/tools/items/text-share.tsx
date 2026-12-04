@@ -28,6 +28,7 @@ import {
   encodePayloadToHash,
   type SharedPayload,
 } from '@/lib/hash-share';
+import { checkKvHealth, createKvPaste, fetchKvPaste } from '@/lib/cf-kv-client';
 
 const JSONBIN_URL = 'https://api.jsonbin.io/v3/b';
 
@@ -54,6 +55,9 @@ export default function TextShareTool() {
   const [cloudError, setCloudError] = useState('');
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [apiKeySaved, setApiKeySaved] = useState(false);
+  const [kvAvailable, setKvAvailable] = useState(false);
+  const [kvTtl, setKvTtl] = useState<3600 | 86400 | 604800>(86400);
+  const [kvBurn, setKvBurn] = useState(false);
 
   const [retrieveId, setRetrieveId] = useState('');
   const [retrieved, setRetrieved] = useState<{
@@ -73,14 +77,34 @@ export default function TextShareTool() {
     setTimeout(() => setCopiedKey(''), 1500);
   };
 
-  const retrieveFromJsonBin = async (idToFetch?: string) => {
+  const retrieveFromJsonBin = async (idToFetch?: string, preferKv = false) => {
     const raw = idToFetch ?? retrieveId;
-    const id = raw.includes('?id=') ? raw.split('?id=')[1].split('&')[0] : raw.trim();
+    const isKvQuery = preferKv || raw.includes('?kv=');
+    const id = raw.includes('?kv=')
+      ? raw.split('?kv=')[1].split('&')[0]
+      : raw.includes('?id=')
+      ? raw.split('?id=')[1].split('&')[0]
+      : raw.trim();
     if (!id) return;
 
     setRetrieving(true);
     setCloudError('');
     try {
+      if (isKvQuery || /^[a-z0-9]{8}$/i.test(id)) {
+        const kvRec = await fetchKvPaste(id);
+        if (kvRec) {
+          setRetrieved({
+            title: kvRec.title || 'Shared Text',
+            text: kvRec.content,
+            createdAt: kvRec.createdAt,
+          });
+          return;
+        }
+        if (isKvQuery) {
+          setCloudError('Paste not found, expired, or already burned after reading.');
+          return;
+        }
+      }
       const res = await axios.get(`${JSONBIN_URL}/${id}/latest`);
       setRetrieved(res.data.record);
     } catch {
@@ -100,6 +124,10 @@ export default function TextShareTool() {
         if (active && key) setApiKeyInput(key);
       } catch {}
 
+      void checkKvHealth().then((h) => {
+        if (active) setKvAvailable(h.kvAvailable);
+      });
+
       const hash = window.location.hash;
       if (hash && (hash.startsWith('#z=') || hash.startsWith('#b='))) {
         const payload = await decodePayloadFromHash(hash);
@@ -111,12 +139,20 @@ export default function TextShareTool() {
       }
 
       const params = new URLSearchParams(window.location.search);
+      const kvId = params.get('kv');
+      if (kvId && active) {
+        setMode('cloud');
+        setCloudTab('retrieve');
+        setRetrieveId(kvId);
+        void retrieveFromJsonBin(kvId, true);
+        return;
+      }
       const id = params.get('id');
       if (id && active) {
         setMode('cloud');
         setCloudTab('retrieve');
         setRetrieveId(id);
-        retrieveFromJsonBin(id);
+        void retrieveFromJsonBin(id, false);
         return;
       }
 
@@ -184,12 +220,35 @@ export default function TextShareTool() {
       setCloudError('Please enter some text.');
       return;
     }
+
+    // Prefer built-in Cloudflare KV when bound (zero API key, TTL + burn-after-read)
+    if (kvAvailable) {
+      setCloudLoading(true);
+      setCloudError('');
+      try {
+        const created = await createKvPaste({
+          title: cloudTitle.trim() || 'Untitled',
+          content: cloudText,
+          lang: 'text',
+          ttl: kvTtl,
+          burnAfterRead: kvBurn,
+        });
+        const url = `${window.location.origin}${window.location.pathname}?kv=${created.id}`;
+        setCloudShareUrl(url);
+      } catch (err) {
+        setCloudError(err instanceof Error ? err.message : 'Failed to create Cloudflare KV paste.');
+      } finally {
+        setCloudLoading(false);
+      }
+      return;
+    }
+
     const storedKey =
       apiKeyInput.trim() ||
       (typeof window !== 'undefined' ? localStorage.getItem('jsonbin_api_key') || '' : '');
     if (!storedKey) {
       setCloudError(
-        'No JSONBin API key set. Enter one below or configure it in Settings.'
+        'Cloudflare KV (SHARE_KV) is not bound and no JSONBin API key is set. Bind SHARE_KV on Cloudflare or enter a JSONBin key below.'
       );
       return;
     }
@@ -525,6 +584,41 @@ export default function TextShareTool() {
                 />
               </div>
 
+              {kvAvailable && (
+                <div className="flex flex-wrap items-center gap-3 p-3 border border-emerald-500/40 bg-emerald-500/10 font-mono text-xs">
+                  <span className="text-emerald-400 font-bold">Cloudflare KV Active</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[var(--muted-fg)]">Expires:</span>
+                    {([
+                      [3600, '1h'],
+                      [86400, '24h'],
+                      [604800, '7d'],
+                    ] as const).map(([sec, lbl]) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => setKvTtl(sec)}
+                        className={`px-2 py-0.5 border cursor-pointer ${
+                          kvTtl === sec
+                            ? 'border-[var(--primary)] bg-[var(--primary)] text-white font-bold'
+                            : 'border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                  <label className="flex items-center gap-1.5 cursor-pointer text-[var(--fg)]">
+                    <input
+                      type="checkbox"
+                      checked={kvBurn}
+                      onChange={(e) => setKvBurn(e.target.checked)}
+                    />
+                    <span>Burn after reading</span>
+                  </label>
+                </div>
+              )}
+
               <button
                 type="button"
                 className="wb-btn-primary"
@@ -532,7 +626,13 @@ export default function TextShareTool() {
                 disabled={cloudLoading}
               >
                 <Cloud className="w-4 h-4" />
-                <span>{cloudLoading ? 'Uploading...' : 'Create JSONBin Link'}</span>
+                <span>
+                  {cloudLoading
+                    ? 'Uploading...'
+                    : kvAvailable
+                    ? 'Create Cloudflare KV Link'
+                    : 'Create JSONBin Link'}
+                </span>
               </button>
 
               {cloudError && (

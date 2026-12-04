@@ -22,6 +22,7 @@ import {
 } from '@/components/workbench/Workbench';
 import { decodeShortUrlParam, encodeShortUrlParam } from '@/lib/engines/calc-other';
 import { downloadDataUrl } from '@/lib/download';
+import { checkKvHealth, createKvShortUrl } from '@/lib/cf-kv-client';
 
 interface ShortHistoryItem {
   id: string;
@@ -32,13 +33,13 @@ interface ShortHistoryItem {
 }
 
 const HISTORY_STORAGE_KEY = 'self_shortener_history';
-const JSONBIN_KEY = '$2a$10$w4r0lC1o541Qe97VwR5JCOx9kP0rB72f1i0J3n0yG4r4mG8mG8mGy';
 
 export default function UrlShortenerTool() {
   const [url, setUrl] = useState('');
   const [alias, setAlias] = useState('');
   const [shortUrl, setShortUrl] = useState('');
   const [shortMode, setShortMode] = useState<'self' | 'cloud'>('self');
+  const [kvAvailable, setKvAvailable] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
@@ -53,9 +54,10 @@ export default function UrlShortenerTool() {
 
   // Check URL parameters for redirect on mount
   useEffect(() => {
+    void checkKvHealth().then((h) => setKvAvailable(h.kvAvailable));
+
     const params = new URLSearchParams(window.location.search);
     const toParam = params.get('to') || params.get('go') || params.get('url') || params.get('r');
-    const idParam = params.get('id');
 
     if (toParam) {
       const target = decodeShortUrlParam(toParam);
@@ -65,29 +67,6 @@ export default function UrlShortenerTool() {
           setIsRedirecting(true);
         }, 0);
       }
-    } else if (idParam) {
-      const fetchBin = async () => {
-        try {
-          const res = await fetch(`https://api.jsonbin.io/v3/b/${idParam}/latest`, {
-            headers: {
-              'X-Access-Key': JSONBIN_KEY,
-            },
-          });
-          if (res.ok) {
-            const json = await res.json();
-            const destination = json.record?.url || json.record?.destination;
-            if (destination && /^https?:\/\//i.test(destination)) {
-              setRedirectTarget(destination);
-              setIsRedirecting(true);
-            }
-          }
-        } catch (err) {
-          console.error('Failed to load short link record', err);
-        }
-      };
-      setTimeout(() => {
-        fetchBin();
-      }, 0);
     }
   }, []);
 
@@ -175,38 +154,23 @@ export default function UrlShortenerTool() {
         setShortUrl(finalUrl);
         saveToHistory(targetUrl, finalUrl, 'Self-Hosted (Local)');
       } else {
-        const binPayload = {
+        if (!kvAvailable) {
+          setError(
+            'Cloud Short Links require Cloudflare KV (SHARE_KV) binding on your Worker. Switch to Self-Hosted mode or bind SHARE_KV in Cloudflare Settings.'
+          );
+          setLoading(false);
+          return;
+        }
+        const created = await createKvShortUrl({
           url: targetUrl,
           alias: alias.trim() || undefined,
-          created: new Date().toISOString(),
-        };
-
-        const res = await fetch('https://api.jsonbin.io/v3/b', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Master-Key': JSONBIN_KEY,
-            'X-Bin-Private': 'false',
-          },
-          body: JSON.stringify(binPayload),
+          ttl: 604800,
         });
-
-        if (res.ok) {
-          const json = await res.json();
-          const binId = json.metadata.id;
-          const finalUrl = `${baseUrl}?id=${binId}`;
-          setShortUrl(finalUrl);
-          saveToHistory(targetUrl, finalUrl, 'Cloud Short ID');
-        } else {
-          const encoded = encodeShortUrlParam(targetUrl);
-          const finalUrl = `${baseUrl}?to=${encoded}`;
-          setShortUrl(finalUrl);
-          saveToHistory(targetUrl, finalUrl, 'Self-Hosted');
-        }
+        setShortUrl(created.shortUrl);
+        saveToHistory(targetUrl, created.shortUrl, 'Cloudflare KV (/s/)');
       }
     } catch (err: unknown) {
-      console.error(err);
-      setError('Failed to generate link. Please check your URL.');
+      setError(err instanceof Error ? err.message : 'Failed to generate link. Please check your URL.');
     } finally {
       setLoading(false);
     }

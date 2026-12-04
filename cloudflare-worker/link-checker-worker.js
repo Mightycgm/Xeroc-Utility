@@ -19,12 +19,19 @@ const BROWSER_UA =
 
 const MAX_URL_LENGTH = 2048;
 const MAX_HTML_BYTES = 65536; // 64 KB hard streaming cap
+const MAX_PASTE_BYTES = 102400; // 100 KB hard cap for KV pastes
 const CACHE_TTL_SECONDS = 1200; // 20 minutes
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQ = 12;
+const WRITE_RATE_LIMIT_MAX_REQ = 8;
 
-// Isolate-level sliding window rate limiter (bounded cardinality to prevent memory growth)
+const ALLOWED_PASTE_TTLS = new Set([3600, 86400, 604800]); // 1h, 24h, 7d
+const ALLOWED_SHORT_TTLS = new Set([86400, 604800, 2592000]); // 24h, 7d, 30d
+const RESERVED_ALIASES = new Set(['api', 's', 'tools', 'settings', 'admin', 'login', 'health', 'scan']);
+
+// Isolate-level sliding window rate limiters (bounded cardinality to prevent memory growth)
 const ipRateMap = new Map();
+const ipWriteRateMap = new Map();
 const MAX_TRACKED_IPS = 2000;
 
 function isAllowedOrigin(origin) {
@@ -64,29 +71,153 @@ function jsonResponse(data, status = 200, origin = '', extraHeaders = {}) {
   });
 }
 
-function checkRateLimit(ip) {
+function checkRateLimit(ip, map = ipRateMap, maxReq = RATE_LIMIT_MAX_REQ) {
   const now = Date.now();
-  if (ipRateMap.size > MAX_TRACKED_IPS) {
+  if (map.size > MAX_TRACKED_IPS) {
     // Evict stale entries to keep memory bounded
-    for (const [k, v] of ipRateMap.entries()) {
-      if (now - v.windowStart > RATE_LIMIT_WINDOW_MS) ipRateMap.delete(k);
+    for (const [k, v] of map.entries()) {
+      if (now - v.windowStart > RATE_LIMIT_WINDOW_MS) map.delete(k);
     }
-    if (ipRateMap.size > MAX_TRACKED_IPS) ipRateMap.clear();
+    if (map.size > MAX_TRACKED_IPS) map.clear();
   }
 
-  const entry = ipRateMap.get(ip);
+  const entry = map.get(ip);
   if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
-    ipRateMap.set(ip, { count: 1, windowStart: now });
-    return { allowed: true, remaining: RATE_LIMIT_MAX_REQ - 1, retryAfter: 0 };
+    map.set(ip, { count: 1, windowStart: now });
+    return { allowed: true, remaining: maxReq - 1, retryAfter: 0 };
   }
 
-  if (entry.count >= RATE_LIMIT_MAX_REQ) {
+  if (entry.count >= maxReq) {
     const retryAfter = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - (now - entry.windowStart)) / 1000));
     return { allowed: false, remaining: 0, retryAfter };
   }
 
   entry.count += 1;
-  return { allowed: true, remaining: RATE_LIMIT_MAX_REQ - entry.count, retryAfter: 0 };
+  return { allowed: true, remaining: maxReq - entry.count, retryAfter: 0 };
+}
+
+function generateSecureId(length = 8) {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += chars[bytes[i] % chars.length];
+  }
+  return out;
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function verifyTurnstileIfConfigured(token, ip, env) {
+  if (!env.TURNSTILE_SECRET_KEY) return true;
+  if (!token || typeof token !== 'string') return false;
+  try {
+    const form = new URLSearchParams({
+      secret: env.TURNSTILE_SECRET_KEY,
+      response: token,
+      remoteip: ip,
+    });
+    const res = await fetchTimeout(
+      'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+      { method: 'POST', body: form },
+      5000
+    );
+    if (!res.ok) return false;
+    const data = await res.json();
+    return Boolean(data?.success);
+  } catch {
+    return false;
+  }
+}
+
+async function isDomainMaliciousViaCfDns(hostname) {
+  try {
+    const res = await fetchTimeout(
+      `https://security.cloudflare-dns.com/dns-query?name=${encodeURIComponent(hostname)}&type=A`,
+      { headers: { Accept: 'application/dns-json' } },
+      4500
+    );
+    if (!res.ok) return false;
+    const data = await res.json();
+    const answers = Array.isArray(data.Answer) ? data.Answer : [];
+    const comments = Array.isArray(data.Comment) ? data.Comment : [];
+    return (
+      answers.some((a) => a.data === '0.0.0.0' || a.data === '::') ||
+      comments.some((c) => /censored|filtered|blocked/i.test(c))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function renderInterstitialPage(targetUrl, id, createdAt) {
+  let host = targetUrl;
+  try {
+    host = new URL(targetUrl).hostname;
+  } catch {
+    // ignore
+  }
+  const safeUrl = escapeHtml(targetUrl);
+  const safeHost = escapeHtml(host);
+  const safeId = escapeHtml(id);
+  const safeDate = escapeHtml(createdAt || '');
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>Redirect Preview — UtilityHub</title>
+  <style>
+    body{margin:0;background:#09090b;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:20px}
+    .card{max-width:560px;width:100%;background:#111114;border:2px solid #3f3f4a;padding:24px}
+    .badge{display:inline-block;font-size:11px;font-weight:700;padding:3px 8px;border:1px solid #e11d2e;color:#f87171;background:rgba(225,29,46,.12);text-transform:uppercase;letter-spacing:.06em}
+    h1{font-size:18px;margin:14px 0 8px}
+    p{font-size:12px;color:#a1a1aa;line-height:1.6;margin:0 0 14px}
+    .urlbox{background:#09090b;border:1px solid #272730;padding:12px;word-break:break-all;font-size:12px;color:#f4f4f5;margin-bottom:16px}
+    .host{color:#22c55e;font-weight:700;margin-bottom:4px;font-size:13px}
+    .actions{display:flex;flex-wrap:wrap;gap:10px}
+    a.btn{display:inline-block;padding:10px 16px;font-size:12px;font-weight:700;text-decoration:none;border:1px solid #3f3f4a;color:#f4f4f5;background:#19191f}
+    a.primary{background:#e11d2e;border-color:#e11d2e;color:#fff}
+    .meta{margin-top:16px;font-size:11px;color:#71717a}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">UtilityHub Safe Redirect Preview</span>
+    <h1>You are leaving UtilityHub</h1>
+    <p>Verify the destination domain below before continuing. UtilityHub displays this preview to protect visitors from hidden phishing redirects.</p>
+    <div class="urlbox">
+      <div class="host">${safeHost}</div>
+      <div>${safeUrl}</div>
+    </div>
+    <div class="actions">
+      <a class="btn primary" href="${safeUrl}" rel="noopener noreferrer nofollow">Continue to ${safeHost} &rarr;</a>
+      <a class="btn" href="/tools/link-checker/">Inspect Link Safety</a>
+    </div>
+    <div class="meta">Short ID: /s/${safeId}${safeDate ? ` &middot; Created: ${safeDate}` : ''}</div>
+  </main>
+</body>
+</html>`;
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store',
+    },
+  });
 }
 
 function isPrivateOrBlockedHost(hostname) {
@@ -666,6 +797,9 @@ export default {
             urlscanSubmit: Boolean(env.URLSCAN_API_KEY),
             urlscanSearch: true,
             virustotal: Boolean(env.VIRUSTOTAL_API_KEY),
+            kvStore: Boolean(env.SHARE_KV),
+            turnstile: Boolean(env.TURNSTILE_SECRET_KEY),
+            passcodeRequired: Boolean(env.WRITE_PASSCODE),
           },
         },
         200,
@@ -789,6 +923,226 @@ export default {
           'X-Cache': 'MISS',
         },
       });
+    }
+
+    // ------------------------------------------------------------------
+    // Hardened KV Pastebin API: POST /api/paste & GET /api/paste/:id
+    // ------------------------------------------------------------------
+    if (path === '/api/paste' && request.method === 'POST') {
+      if (origin && !isAllowedOrigin(origin)) {
+        return jsonResponse({ error: 'Origin not allowed' }, 403, '');
+      }
+      if (!env.SHARE_KV) {
+        return jsonResponse({ error: 'Cloudflare KV (SHARE_KV) is not bound on this Worker.' }, 503, origin);
+      }
+
+      const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+      const rl = checkRateLimit(clientIp, ipWriteRateMap, WRITE_RATE_LIMIT_MAX_REQ);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: 'Write rate limit exceeded. Try again shortly.' },
+          429,
+          origin,
+          { 'Retry-After': String(rl.retryAfter) }
+        );
+      }
+
+      const contentLen = Number(request.headers.get('content-length') || 0);
+      if (contentLen > MAX_PASTE_BYTES + 4096) {
+        return jsonResponse({ error: 'Paste exceeds 100 KB limit.' }, 413, origin);
+      }
+
+      let body;
+      try {
+        const raw = await readBoundedText(request, MAX_PASTE_BYTES + 4096);
+        body = JSON.parse(raw);
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON payload' }, 400, origin);
+      }
+
+      if (env.WRITE_PASSCODE && body?.passcode !== env.WRITE_PASSCODE) {
+        return jsonResponse({ error: 'Invalid or missing write passcode.' }, 401, origin);
+      }
+
+      const turnstileOk = await verifyTurnstileIfConfigured(body?.turnstileToken, clientIp, env);
+      if (!turnstileOk) {
+        return jsonResponse({ error: 'Turnstile verification failed.' }, 403, origin);
+      }
+
+      const content = typeof body?.content === 'string' ? body.content : '';
+      if (!content.trim()) {
+        return jsonResponse({ error: 'Content cannot be empty.' }, 400, origin);
+      }
+      if (new TextEncoder().encode(content).byteLength > MAX_PASTE_BYTES) {
+        return jsonResponse({ error: 'Content exceeds 100 KB maximum size.' }, 413, origin);
+      }
+
+      const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 120) : '';
+      const lang = typeof body?.lang === 'string' ? body.lang.trim().slice(0, 32) : 'text';
+      const ttl = ALLOWED_PASTE_TTLS.has(Number(body?.ttl)) ? Number(body.ttl) : 86400;
+      const burnAfterRead = Boolean(body?.burnAfterRead);
+      const id = generateSecureId(8);
+      const createdAt = new Date().toISOString();
+
+      await env.SHARE_KV.put(
+        `paste:${id}`,
+        JSON.stringify({ title, content, lang, createdAt, burnAfterRead }),
+        { expirationTtl: ttl }
+      );
+
+      return jsonResponse(
+        { ok: true, id, ttl, burnAfterRead, createdAt },
+        201,
+        origin,
+        { 'Cache-Control': 'no-store' }
+      );
+    }
+
+    if (path.startsWith('/api/paste/') && request.method === 'GET') {
+      if (origin && !isAllowedOrigin(origin)) {
+        return jsonResponse({ error: 'Origin not allowed' }, 403, '');
+      }
+      if (!env.SHARE_KV) {
+        return jsonResponse({ error: 'Cloudflare KV (SHARE_KV) is not bound.' }, 503, origin);
+      }
+      const id = path.slice('/api/paste/'.length);
+      if (!/^[a-zA-Z0-9_-]{6,16}$/.test(id)) {
+        return jsonResponse({ error: 'Invalid paste ID.' }, 400, origin);
+      }
+
+      const raw = await env.SHARE_KV.get(`paste:${id}`);
+      if (!raw) {
+        return jsonResponse({ error: 'Paste not found or expired.' }, 404, origin, {
+          'Cache-Control': 'no-store',
+        });
+      }
+
+      const record = JSON.parse(raw);
+      if (record.burnAfterRead && ctx?.waitUntil) {
+        ctx.waitUntil(env.SHARE_KV.delete(`paste:${id}`));
+      } else if (record.burnAfterRead) {
+        await env.SHARE_KV.delete(`paste:${id}`);
+      }
+
+      return jsonResponse({ ok: true, id, record }, 200, origin, {
+        'Cache-Control': 'no-store',
+      });
+    }
+
+    // ------------------------------------------------------------------
+    // Hardened KV URL Shortener API: POST /api/shorten & GET /s/:id
+    // ------------------------------------------------------------------
+    if (path === '/api/shorten' && request.method === 'POST') {
+      if (origin && !isAllowedOrigin(origin)) {
+        return jsonResponse({ error: 'Origin not allowed' }, 403, '');
+      }
+      if (!env.SHARE_KV) {
+        return jsonResponse({ error: 'Cloudflare KV (SHARE_KV) is not bound on this Worker.' }, 503, origin);
+      }
+
+      const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+      const rl = checkRateLimit(clientIp, ipWriteRateMap, WRITE_RATE_LIMIT_MAX_REQ);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: 'Write rate limit exceeded. Try again shortly.' },
+          429,
+          origin,
+          { 'Retry-After': String(rl.retryAfter) }
+        );
+      }
+
+      let body;
+      try {
+        const raw = await readBoundedText(request, 4096);
+        body = JSON.parse(raw);
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON payload.' }, 400, origin);
+      }
+
+      if (env.WRITE_PASSCODE && body?.passcode !== env.WRITE_PASSCODE) {
+        return jsonResponse({ error: 'Invalid or missing write passcode.' }, 401, origin);
+      }
+
+      const turnstileOk = await verifyTurnstileIfConfigured(body?.turnstileToken, clientIp, env);
+      if (!turnstileOk) {
+        return jsonResponse({ error: 'Turnstile verification failed.' }, 403, origin);
+      }
+
+      const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';
+      let parsed;
+      try {
+        parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
+      } catch {
+        return jsonResponse({ error: 'Invalid destination URL.' }, 400, origin);
+      }
+
+      if (!isSafeOutboundUrl(parsed)) {
+        return jsonResponse({ error: 'Blocked private, local, or unsafe URL.' }, 400, origin);
+      }
+
+      // Auto-Guard: block known malicious/phishing destinations before shortening
+      const [cfBlocked, urlhausRes] = await Promise.all([
+        isDomainMaliciousViaCfDns(parsed.hostname),
+        queryUrlhaus([parsed.hostname]),
+      ]);
+      if (cfBlocked || urlhausRes?.listed) {
+        return jsonResponse(
+          { error: 'Blocked: destination domain is flagged by threat intelligence.' },
+          400,
+          origin
+        );
+      }
+
+      let id = '';
+      if (typeof body?.alias === 'string' && body.alias.trim()) {
+        const cleanAlias = body.alias.trim();
+        if (!/^[a-zA-Z0-9_-]{3,24}$/.test(cleanAlias) || RESERVED_ALIASES.has(cleanAlias.toLowerCase())) {
+          return jsonResponse({ error: 'Alias must be 3-24 alphanumeric/dash characters.' }, 400, origin);
+        }
+        const existing = await env.SHARE_KV.get(`short:${cleanAlias}`);
+        if (existing) {
+          return jsonResponse({ error: 'This alias is already taken.' }, 409, origin);
+        }
+        id = cleanAlias;
+      } else {
+        id = generateSecureId(7);
+      }
+
+      const ttl = ALLOWED_SHORT_TTLS.has(Number(body?.ttl)) ? Number(body.ttl) : 604800;
+      const createdAt = new Date().toISOString();
+
+      await env.SHARE_KV.put(
+        `short:${id}`,
+        JSON.stringify({ url: parsed.href, createdAt }),
+        { expirationTtl: ttl }
+      );
+
+      const shortUrl = `${reqUrl.origin}/s/${id}`;
+      return jsonResponse(
+        { ok: true, id, shortUrl, url: parsed.href, ttl, createdAt },
+        201,
+        origin,
+        { 'Cache-Control': 'no-store' }
+      );
+    }
+
+    if (path.startsWith('/s/') && request.method === 'GET') {
+      if (!env.SHARE_KV) {
+        return new Response('Short link storage is not configured.', { status: 503 });
+      }
+      const id = path.slice('/s/'.length);
+      if (!/^[a-zA-Z0-9_-]{3,24}$/.test(id)) {
+        return new Response('Invalid short link.', { status: 400 });
+      }
+      const raw = await env.SHARE_KV.get(`short:${id}`);
+      if (!raw) {
+        return new Response('Short link not found or expired.', { status: 404 });
+      }
+      const record = JSON.parse(raw);
+      if (!record?.url || !/^https?:\/\//i.test(record.url)) {
+        return new Response('Invalid stored destination.', { status: 500 });
+      }
+      return renderInterstitialPage(record.url, id, record.createdAt);
     }
 
     if (env.ASSETS) {
