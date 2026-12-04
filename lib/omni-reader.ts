@@ -65,6 +65,17 @@ export function analyzeOmniInput(raw: string): OmniAnswer[] {
   if (!text) return [];
   const answers: OmniAnswer[] = [];
 
+  // 0. URL detection -> offer "Is This Link Safe?"
+  if (/^https?:\/\/\S+$/i.test(text)) {
+    answers.push({
+      label: 'Check Link Safety',
+      value: `Inspect ${text.slice(0, 64)}${text.length > 64 ? '...' : ''} (redirects, threat DNS & preview)`,
+      toolId: 'link-checker',
+      carryType: 'text',
+      carryValue: text,
+    });
+  }
+
   // 1. Color detection
   const color = parseColorString(text);
   if (color) {

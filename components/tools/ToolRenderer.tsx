@@ -73,6 +73,7 @@ const TOOL_COMPONENTS: Record<string, ComponentType> = {
   'decoder': dynamic(() => import('./items/decoder'), { ssr: false, loading: ToolLoadingFallback }),
   'markdown-writer': dynamic(() => import('./items/markdown-writer'), { ssr: false, loading: ToolLoadingFallback }),
   'url-shortener': dynamic(() => import('./items/url-shortener'), { ssr: false, loading: ToolLoadingFallback }),
+  'link-checker': dynamic(() => import('./items/link-checker'), { ssr: false, loading: ToolLoadingFallback }),
 
   'algebra-calc': dynamic(() => import('./items/algebra-calc'), { ssr: false, loading: ToolLoadingFallback }),
   'base-converter': dynamic(() => import('./items/base-converter'), { ssr: false, loading: ToolLoadingFallback }),
