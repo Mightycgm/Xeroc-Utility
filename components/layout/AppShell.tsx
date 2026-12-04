@@ -13,10 +13,11 @@ import {
   Moon,
   Search,
   Settings,
+  Star,
   Sun,
   X,
 } from 'lucide-react';
-import { ALL_TOOLS, TOOL_CATEGORIES, getCategoryForTool, getToolById } from '@/lib/tools-registry';
+import { ALL_TOOLS, TOOL_CATEGORIES, getCategoryForTool, getToolById, type ToolItem } from '@/lib/tools-registry';
 import { ToolIcon } from '@/components/workbench/ToolIcon';
 import { matchToolsForQuery } from '@/lib/omni-reader';
 
@@ -29,10 +30,34 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState('');
   const [isLight, setIsLight] = useState(false);
+  const [pinnedIds, setPinnedIds] = useState<string[]>([]);
 
   useEffect(() => {
     setIsLight(document.documentElement.classList.contains('light'));
+    try {
+      const raw = localStorage.getItem('uh-pinned-tools');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setPinnedIds(parsed.filter((id): id is string => typeof id === 'string' && Boolean(getToolById(id))));
+        }
+      }
+    } catch {}
   }, []);
+
+  const togglePin = (toolId: string, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setPinnedIds((prev) => {
+      const next = prev.includes(toolId)
+        ? prev.filter((id) => id !== toolId)
+        : [toolId, ...prev];
+      try {
+        localStorage.setItem('uh-pinned-tools', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -73,6 +98,22 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     if (!paletteQuery.trim()) return ALL_TOOLS.slice(0, 14);
     return matchToolsForQuery(paletteQuery).slice(0, 18);
   }, [paletteQuery]);
+
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
+
+  const pinnedTools = useMemo(() => {
+    const q = sidebarFilter.trim().toLowerCase();
+    const list = pinnedIds
+      .map((id) => getToolById(id))
+      .filter((t): t is ToolItem => Boolean(t));
+    if (!q) return list;
+    return list.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.id.toLowerCase().includes(q) ||
+        (t.keywords || []).some((k) => k.toLowerCase().includes(q))
+    );
+  }, [pinnedIds, sidebarFilter]);
 
   const filteredCategories = useMemo(() => {
     const q = sidebarFilter.trim().toLowerCase();
@@ -139,6 +180,67 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             <span>Omnibox &amp; Index</span>
           </Link>
 
+          {/* Pinned Tools Section */}
+          {pinnedTools.length > 0 && (
+            <div>
+              <button
+                type="button"
+                onClick={() => setCollapsed((prev) => ({ ...prev, __pinned: !prev.__pinned }))}
+                className="w-full flex items-center justify-between px-3.5 py-2 text-left font-mono text-[11px] font-semibold uppercase tracking-wider text-amber-400 bg-[var(--bg)] hover:text-amber-300 cursor-pointer"
+              >
+                <span className="flex items-center gap-1.5">
+                  <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                  Pinned ({pinnedTools.length})
+                </span>
+                {!sidebarFilter.trim() && collapsed.__pinned ? (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </button>
+              {(Boolean(sidebarFilter.trim()) || !collapsed.__pinned) && (
+                <div className="divide-y divide-[var(--border)] border-t border-[var(--border)]">
+                  {pinnedTools.map((tool) => {
+                    const active = pathname.replace(/\/$/, '') === tool.href;
+                    return (
+                      <div
+                        key={`pin-${tool.id}`}
+                        className={`group flex items-center transition-colors ${
+                          active
+                            ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-semibold'
+                            : 'text-[var(--muted-fg)] hover:bg-[var(--muted)] hover:text-[var(--fg)]'
+                        }`}
+                      >
+                        <Link
+                          href={tool.href}
+                          prefetch={false}
+                          onClick={() => setMobileOpen(false)}
+                          className="flex-1 min-w-0 flex items-center gap-2.5 pl-3.5 pr-1 py-2 text-xs"
+                        >
+                          <ToolIcon name={tool.icon} className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{tool.name}</span>
+                        </Link>
+                        <button
+                          type="button"
+                          onClick={(e) => togglePin(tool.id, e)}
+                          title="Unpin tool"
+                          aria-label={`Unpin ${tool.name}`}
+                          className={`px-2.5 py-2 shrink-0 cursor-pointer transition-colors ${
+                            active
+                              ? 'text-amber-300 hover:text-white'
+                              : 'text-amber-400 hover:text-amber-300'
+                          }`}
+                        >
+                          <Star className="w-3.5 h-3.5 fill-current" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {filteredCategories.map((cat) => {
             const isCollapsed = !sidebarFilter.trim() && Boolean(collapsed[cat.id]);
             return (
@@ -157,21 +259,43 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                   <div className="divide-y divide-[var(--border)] border-t border-[var(--border)]">
                     {cat.tools.map((tool) => {
                       const active = pathname.replace(/\/$/, '') === tool.href;
+                      const isPinned = pinnedSet.has(tool.id);
                       return (
-                        <Link
+                        <div
                           key={tool.id}
-                          href={tool.href}
-                          prefetch={false}
-                          onClick={() => setMobileOpen(false)}
-                          className={`flex items-center gap-2.5 px-3.5 py-2 text-xs transition-colors ${
+                          className={`group flex items-center transition-colors ${
                             active
                               ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-semibold'
                               : 'text-[var(--muted-fg)] hover:bg-[var(--muted)] hover:text-[var(--fg)]'
                           }`}
                         >
-                          <ToolIcon name={tool.icon} className="w-3.5 h-3.5 shrink-0" />
-                          <span className="truncate">{tool.name}</span>
-                        </Link>
+                          <Link
+                            href={tool.href}
+                            prefetch={false}
+                            onClick={() => setMobileOpen(false)}
+                            className="flex-1 min-w-0 flex items-center gap-2.5 pl-3.5 pr-1 py-2 text-xs"
+                          >
+                            <ToolIcon name={tool.icon} className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">{tool.name}</span>
+                          </Link>
+                          <button
+                            type="button"
+                            onClick={(e) => togglePin(tool.id, e)}
+                            title={isPinned ? 'Unpin tool' : 'Pin tool to top'}
+                            aria-label={isPinned ? `Unpin ${tool.name}` : `Pin ${tool.name}`}
+                            className={`px-2.5 py-2 shrink-0 cursor-pointer transition-opacity ${
+                              isPinned
+                                ? active
+                                  ? 'text-amber-300 opacity-100'
+                                  : 'text-amber-400 opacity-100'
+                                : active
+                                ? 'text-white/60 hover:text-amber-200 opacity-70 group-hover:opacity-100'
+                                : 'text-[var(--muted-fg)] hover:text-amber-400 opacity-35 group-hover:opacity-100'
+                            }`}
+                          >
+                            <Star className={`w-3.5 h-3.5 ${isPinned ? 'fill-current' : ''}`} />
+                          </button>
+                        </div>
                       );
                     })}
                   </div>

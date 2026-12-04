@@ -83,6 +83,7 @@ body {
 }
 
 /* Industrial Workbench Primitives */
+@layer components {
 .wb-frame {
   border: 2px solid var(--border-strong);
   background: var(--card);
@@ -200,6 +201,7 @@ body {
 .wb-btn-ghost:hover:not(:disabled) {
   background: var(--muted);
   color: var(--fg);
+}
 }
 
 /* Flush toggle switch exception (only pills allowed on switches) */
