@@ -498,8 +498,9 @@ export default {
     }
 
     const reqUrl = new URL(request.url);
+    const path = reqUrl.pathname.replace(/\/+$/, '') || '/';
 
-    if (reqUrl.pathname === '/' || reqUrl.pathname === '/health') {
+    if (path === '/' || path === '/health' || path === '/api/health') {
       return jsonResponse({
         ok: true,
         service: 'xeroc-link-checker-worker',
@@ -513,7 +514,7 @@ export default {
       });
     }
 
-    if (reqUrl.pathname === '/scan') {
+    if (path === '/scan' || path === '/api/scan') {
       let targetUrl = reqUrl.searchParams.get('url') || '';
       if (!targetUrl && request.method === 'POST') {
         try {

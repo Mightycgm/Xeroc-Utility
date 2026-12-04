@@ -141,23 +141,46 @@ export default function LinkCheckerTool() {
   const consumeText = useCarryStore((s) => s.consumeText);
   const consumeFile = useCarryStore((s) => s.consumeFile);
 
-  // Load saved Cloudflare Worker URL on mount & verify health silently
+  // Auto-detect built-in Cloudflare Pages /api/health first, then saved external Worker URL
   useEffect(() => {
-    const saved = getStoredWorkerUrl();
-    if (saved) {
-      setWorkerUrl(saved);
-      setWorkerDraft(saved);
-      void checkWorkerHealth(saved)
-        .then((res) => {
-          if (res.ok) {
-            setWorkerStatus('connected');
-            setWorkerCaps(res.capabilities || null);
-          } else {
-            setWorkerStatus('error');
+    let cancelled = false;
+    const initBackend = async () => {
+      try {
+        const localHealth = await checkWorkerHealth('/api');
+        if (!cancelled && localHealth.ok) {
+          setWorkerUrl('/api');
+          setWorkerDraft('/api');
+          setWorkerStatus('connected');
+          setWorkerCaps(localHealth.capabilities || null);
+          return;
+        }
+      } catch {
+        // Not running on Cloudflare Pages with Functions — fall back to saved Worker URL
+      }
+
+      const saved = getStoredWorkerUrl();
+      if (!cancelled && saved) {
+        setWorkerUrl(saved);
+        setWorkerDraft(saved);
+        try {
+          const res = await checkWorkerHealth(saved);
+          if (!cancelled) {
+            if (res.ok) {
+              setWorkerStatus('connected');
+              setWorkerCaps(res.capabilities || null);
+            } else {
+              setWorkerStatus('error');
+            }
           }
-        })
-        .catch(() => setWorkerStatus('error'));
-    }
+        } catch {
+          if (!cancelled) setWorkerStatus('error');
+        }
+      }
+    };
+    void initBackend();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleSaveWorker = async () => {
@@ -331,7 +354,11 @@ export default function LinkCheckerTool() {
               }`}
             />
             <span>
-              {workerStatus === 'connected' ? 'Worker: ON' : 'Connect Worker'}
+              {workerStatus === 'connected'
+                ? workerUrl === '/api'
+                  ? 'CF API: ON'
+                  : 'Worker: ON'
+                : 'Connect Worker'}
             </span>
             <Settings className="w-3.5 h-3.5 text-[var(--muted-fg)]" />
           </button>
