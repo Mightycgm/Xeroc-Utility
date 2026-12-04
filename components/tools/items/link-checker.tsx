@@ -18,6 +18,8 @@ import {
   QrCode,
   RefreshCw,
   Search,
+  Server,
+  Settings,
   ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
@@ -33,11 +35,15 @@ import {
 import { useCarryStore } from '@/lib/carry-store';
 import {
   analyzeLinkSafety,
+  checkWorkerHealth,
   decodeQrFromImageFile,
+  getStoredWorkerUrl,
+  setStoredWorkerUrl,
   type CheckStatus,
   type LinkAnalysisResult,
   type QrDecodeResult,
   type VerdictLevel,
+  type WorkerCapabilities,
 } from '@/lib/engines/link-checker';
 
 const SAMPLES = [
@@ -122,32 +128,95 @@ export default function LinkCheckerTool() {
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [dragActive, setDragActive] = useState(false);
 
+  // Cloudflare Worker backend state
+  const [workerUrl, setWorkerUrl] = useState('');
+  const [workerDraft, setWorkerDraft] = useState('');
+  const [workerPanelOpen, setWorkerPanelOpen] = useState(false);
+  const [workerTesting, setWorkerTesting] = useState(false);
+  const [workerStatus, setWorkerStatus] = useState<'idle' | 'connected' | 'error'>('idle');
+  const [workerCaps, setWorkerCaps] = useState<WorkerCapabilities | null>(null);
+  const [workerMsg, setWorkerMsg] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const consumeText = useCarryStore((s) => s.consumeText);
   const consumeFile = useCarryStore((s) => s.consumeFile);
 
-  const runScan = useCallback(async (target: string) => {
-    const trimmed = target.trim();
-    if (!trimmed) {
-      setError('Enter a URL or upload a QR code image to inspect.');
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    setRevealRiskyPreview(false);
-    try {
-      const res = await analyzeLinkSafety(trimmed);
-      setResult(res);
-      setHistory((prev) => {
-        const filtered = prev.filter((item) => item.normalizedUrl !== res.normalizedUrl);
-        return [res, ...filtered].slice(0, 8);
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to scan URL.');
-    } finally {
-      setLoading(false);
+  // Load saved Cloudflare Worker URL on mount & verify health silently
+  useEffect(() => {
+    const saved = getStoredWorkerUrl();
+    if (saved) {
+      setWorkerUrl(saved);
+      setWorkerDraft(saved);
+      void checkWorkerHealth(saved)
+        .then((res) => {
+          if (res.ok) {
+            setWorkerStatus('connected');
+            setWorkerCaps(res.capabilities || null);
+          } else {
+            setWorkerStatus('error');
+          }
+        })
+        .catch(() => setWorkerStatus('error'));
     }
   }, []);
+
+  const handleSaveWorker = async () => {
+    const trimmed = workerDraft.trim().replace(/\/+$/, '');
+    if (!trimmed) {
+      setStoredWorkerUrl('');
+      setWorkerUrl('');
+      setWorkerStatus('idle');
+      setWorkerCaps(null);
+      setWorkerMsg('Disconnected — switched back to client-only mode.');
+      return;
+    }
+    setWorkerTesting(true);
+    setWorkerMsg(null);
+    try {
+      const health = await checkWorkerHealth(trimmed);
+      if (health.ok) {
+        setStoredWorkerUrl(trimmed);
+        setWorkerUrl(trimmed);
+        setWorkerStatus('connected');
+        setWorkerCaps(health.capabilities || null);
+        setWorkerMsg('Connected to Cloudflare Worker backend!');
+      } else {
+        setWorkerStatus('error');
+        setWorkerMsg('Worker reachable but /health did not return ok: true.');
+      }
+    } catch {
+      setWorkerStatus('error');
+      setWorkerMsg('Could not reach Worker URL. Check the URL and CORS headers.');
+    } finally {
+      setWorkerTesting(false);
+    }
+  };
+
+  const runScan = useCallback(
+    async (target: string) => {
+      const trimmed = target.trim();
+      if (!trimmed) {
+        setError('Enter a URL or upload a QR code image to inspect.');
+        return;
+      }
+      setLoading(true);
+      setError(null);
+      setRevealRiskyPreview(false);
+      try {
+        const res = await analyzeLinkSafety(trimmed, workerUrl || getStoredWorkerUrl());
+        setResult(res);
+        setHistory((prev) => {
+          const filtered = prev.filter((item) => item.normalizedUrl !== res.normalizedUrl);
+          return [res, ...filtered].slice(0, 8);
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to scan URL.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [workerUrl]
+  );
 
   const handleQrFile = useCallback(
     async (file: File) => {
@@ -236,10 +305,126 @@ export default function LinkCheckerTool() {
     <WorkbenchFrame>
       <WorkbenchHeader
         title="Is This Link Safe?"
-        subtitle="NordVPN-inspired link safety checker — threat DNS, phishing heuristics, redirect tracer, safe preview & QR code scanner"
+        subtitle="Link safety checker — threat DNS, multi-hop redirect tracer, VirusTotal, urlscan.io preview & QR code scanner"
         icon="ShieldCheck"
-        meta={result ? `Score ${result.score}/100` : 'Cloudflare 1.1.1.2 + RDAP + Preview'}
+        meta={
+          result
+            ? `Score ${result.score}/100${result.workerUsed ? ' · Worker' : ''}`
+            : workerStatus === 'connected'
+            ? 'Worker Connected'
+            : 'Client-Only Mode'
+        }
+        actions={
+          <button
+            type="button"
+            onClick={() => setWorkerPanelOpen((v) => !v)}
+            className="px-3 py-2 font-mono text-xs inline-flex items-center gap-2 hover:bg-[var(--bg)] transition-colors"
+            title="Configure Cloudflare Worker backend for multi-hop redirects, urlscan.io & VirusTotal"
+          >
+            <Server
+              className={`w-3.5 h-3.5 ${
+                workerStatus === 'connected'
+                  ? 'text-emerald-400'
+                  : workerStatus === 'error'
+                  ? 'text-red-400'
+                  : 'text-[var(--muted-fg)]'
+              }`}
+            />
+            <span>
+              {workerStatus === 'connected' ? 'Worker: ON' : 'Connect Worker'}
+            </span>
+            <Settings className="w-3.5 h-3.5 text-[var(--muted-fg)]" />
+          </button>
+        }
       />
+
+      {/* Collapsible Cloudflare Worker Backend Settings */}
+      {workerPanelOpen && (
+        <div className="p-4 border-b-2 border-[var(--border-strong)] bg-[var(--card)] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-mono text-xs font-bold text-[var(--fg)] flex items-center gap-1.5">
+                <Server className="w-3.5 h-3.5 text-[var(--primary)]" />
+                Cloudflare Worker Deep-Scan Backend (Optional · Free)
+              </h2>
+              <p className="text-[11px] text-[var(--muted-fg)] mt-0.5">
+                Unlocks multi-hop redirect unwrapping (HTTP 302 + meta refresh), abuse.ch URLhaus,
+                live urlscan.io screenshots, and VirusTotal 70+ AV engine checks.
+              </p>
+            </div>
+            <a
+              href="https://github.com/Mightycgm/Xeroc-Utility/blob/main/cloudflare-worker/link-checker-worker.js"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="wb-btn px-2.5 py-1 text-[11px] font-mono inline-flex items-center gap-1"
+            >
+              Get Worker Code <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="url"
+              value={workerDraft}
+              onChange={(e) => setWorkerDraft(e.target.value)}
+              placeholder="https://xeroc-link-checker.your-subdomain.workers.dev"
+              className="wb-input flex-1 h-9 px-3 font-mono text-xs"
+            />
+            <button
+              type="button"
+              onClick={() => void handleSaveWorker()}
+              disabled={workerTesting}
+              className="wb-btn-primary h-9 px-4 font-mono text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+            >
+              {workerTesting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+              Test &amp; Save
+            </button>
+          </div>
+
+          {workerMsg && (
+            <div
+              className={`font-mono text-[11px] ${
+                workerStatus === 'connected'
+                  ? 'text-emerald-400'
+                  : workerStatus === 'error'
+                  ? 'text-red-400'
+                  : 'text-[var(--muted-fg)]'
+              }`}
+            >
+              {workerMsg}
+            </div>
+          )}
+
+          {workerCaps && workerStatus === 'connected' && (
+            <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+              <span className="px-2 py-0.5 border border-emerald-500/50 bg-emerald-500/10 text-emerald-400">
+                Redirect Unwrapper ✓
+              </span>
+              <span className="px-2 py-0.5 border border-emerald-500/50 bg-emerald-500/10 text-emerald-400">
+                URLhaus Feed ✓
+              </span>
+              <span
+                className={`px-2 py-0.5 border ${
+                  workerCaps.urlscanSubmit
+                    ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-400'
+                    : 'border-[var(--border)] bg-[var(--bg)] text-[var(--muted-fg)]'
+                }`}
+              >
+                urlscan.io {workerCaps.urlscanSubmit ? 'Live Scan ✓' : 'Public Cache Only'}
+              </span>
+              <span
+                className={`px-2 py-0.5 border ${
+                  workerCaps.virustotal
+                    ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-400'
+                    : 'border-[var(--border)] bg-[var(--bg)] text-[var(--muted-fg)]'
+                }`}
+              >
+                VirusTotal 70+ {workerCaps.virustotal ? '✓' : '(Add Key in CF)'}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Top URL + QR Input Bar */}
       <div
@@ -566,6 +751,11 @@ export default function LinkCheckerTool() {
                               <span className="font-mono text-xs font-bold text-[var(--fg)]">
                                 {hop.host}
                               </span>
+                              {hop.type && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-mono border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--primary)]">
+                                  {hop.type}
+                                </span>
+                              )}
                               <span className="text-[11px] font-mono text-[var(--muted-fg)]">
                                 — {hop.note}
                               </span>
@@ -617,7 +807,7 @@ export default function LinkCheckerTool() {
                     </div>
                   </div>
 
-                  {result.preview.source === 'microlink' ? (
+                  {result.preview.source !== 'none' ? (
                     <div className="p-4 space-y-3">
                       {(result.preview.screenshotUrl || result.preview.imageUrl) && (
                         <div className="relative border border-[var(--border)] bg-[var(--bg)] overflow-hidden">
@@ -667,7 +857,11 @@ export default function LinkCheckerTool() {
                           )}
                           <div className="font-mono text-[11px] text-[var(--muted-fg)]">
                             {result.preview.publisher ? `${result.preview.publisher} · ` : ''}
-                            Rendered remotely via Microlink headless browser — your device never visited the page.
+                            {result.preview.source === 'urlscan'
+                              ? 'Rendered remotely via urlscan.io sandbox — your device never visited the page.'
+                              : result.preview.source === 'worker-html'
+                              ? 'Metadata extracted safely via Cloudflare Worker.'
+                              : 'Rendered remotely via Microlink headless browser — your device never visited the page.'}
                           </div>
                         </div>
                       </div>
@@ -722,6 +916,113 @@ export default function LinkCheckerTool() {
                 </p>
               )}
             </div>
+
+            {/* VirusTotal Multi-Engine Summary (from Cloudflare Worker) */}
+            {result?.virustotal && (
+              <div className="p-4 md:p-5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-[var(--fg)]">
+                    VirusTotal ({result.virustotal.total} Engines)
+                  </h3>
+                  <a
+                    href={result.virustotal.reportUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-mono text-[11px] text-[var(--primary)] hover:underline inline-flex items-center gap-1"
+                  >
+                    Full Report <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                <div className="grid grid-cols-3 gap-2 font-mono text-xs">
+                  <div className="p-2 border border-[var(--border)] bg-[var(--bg)]">
+                    <div className="text-[10px] text-[var(--muted-fg)] uppercase">Malicious</div>
+                    <div
+                      className={`font-bold mt-0.5 ${
+                        result.virustotal.malicious > 0 ? 'text-red-400' : 'text-emerald-400'
+                      }`}
+                    >
+                      {result.virustotal.malicious}
+                    </div>
+                  </div>
+                  <div className="p-2 border border-[var(--border)] bg-[var(--bg)]">
+                    <div className="text-[10px] text-[var(--muted-fg)] uppercase">Suspicious</div>
+                    <div
+                      className={`font-bold mt-0.5 ${
+                        result.virustotal.suspicious > 0 ? 'text-amber-400' : 'text-[var(--fg)]'
+                      }`}
+                    >
+                      {result.virustotal.suspicious}
+                    </div>
+                  </div>
+                  <div className="p-2 border border-[var(--border)] bg-[var(--bg)]">
+                    <div className="text-[10px] text-[var(--muted-fg)] uppercase">Clean</div>
+                    <div className="font-bold text-emerald-400 mt-0.5">
+                      {result.virustotal.harmless + result.virustotal.undetected}
+                    </div>
+                  </div>
+                </div>
+                {result.virustotal.flaggedBy.length > 0 && (
+                  <div className="p-2 border border-red-500/40 bg-red-500/10 font-mono text-[11px] text-red-300">
+                    Flagged by: {result.virustotal.flaggedBy.join(', ')}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* urlscan.io Sandbox Telemetry (from Cloudflare Worker) */}
+            {result?.urlscan && (
+              <div className="p-4 md:p-5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-[var(--fg)]">
+                    urlscan.io Telemetry
+                  </h3>
+                  <a
+                    href={result.urlscan.resultUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-mono text-[11px] text-[var(--primary)] hover:underline inline-flex items-center gap-1"
+                  >
+                    Open Scan <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                <dl className="grid grid-cols-2 gap-2 font-mono text-xs">
+                  {result.urlscan.country && (
+                    <div className="p-2 border border-[var(--border)] bg-[var(--bg)]">
+                      <dt className="text-[10px] text-[var(--muted-fg)] uppercase">Server Country</dt>
+                      <dd className="text-[var(--fg)] font-bold mt-0.5">{result.urlscan.country}</dd>
+                    </div>
+                  )}
+                  {result.urlscan.ip && (
+                    <div className="p-2 border border-[var(--border)] bg-[var(--bg)]">
+                      <dt className="text-[10px] text-[var(--muted-fg)] uppercase">Main IP</dt>
+                      <dd className="text-[var(--fg)] font-bold truncate mt-0.5">{result.urlscan.ip}</dd>
+                    </div>
+                  )}
+                  {result.urlscan.asnname && (
+                    <div className="col-span-2 p-2 border border-[var(--border)] bg-[var(--bg)]">
+                      <dt className="text-[10px] text-[var(--muted-fg)] uppercase">ASN / Network</dt>
+                      <dd className="text-[var(--fg)] truncate mt-0.5">
+                        {result.urlscan.asn ? `${result.urlscan.asn} · ` : ''}
+                        {result.urlscan.asnname}
+                      </dd>
+                    </div>
+                  )}
+                  {result.urlscan.tlsIssuer && (
+                    <div className="col-span-2 p-2 border border-[var(--border)] bg-[var(--bg)]">
+                      <dt className="text-[10px] text-[var(--muted-fg)] uppercase">TLS Certificate</dt>
+                      <dd className="text-[var(--fg)] truncate mt-0.5">{result.urlscan.tlsIssuer}</dd>
+                    </div>
+                  )}
+                  {result.urlscan.stats && (
+                    <div className="col-span-2 p-2 border border-[var(--border)] bg-[var(--bg)] text-[11px] text-[var(--muted-fg)]">
+                      Contacted <strong className="text-[var(--fg)]">{result.urlscan.stats.ips}</strong> IPs across{' '}
+                      <strong className="text-[var(--fg)]">{result.urlscan.stats.domains}</strong> domains (
+                      <strong className="text-[var(--fg)]">{result.urlscan.stats.requests}</strong> HTTP requests)
+                    </div>
+                  )}
+                </dl>
+              </div>
+            )}
 
             {/* Domain Infrastructure */}
             {activeIntel && (

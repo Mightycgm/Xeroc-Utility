@@ -15,6 +15,8 @@ export interface RedirectHop {
   url: string;
   host: string;
   note: string;
+  type?: string;
+  status?: number | null;
   crossDomain?: boolean;
 }
 
@@ -27,8 +29,92 @@ export interface LinkPreviewData {
   screenshotUrl?: string;
   statusCode?: number;
   finalUrl?: string;
-  source: 'microlink' | 'none';
+  source: 'urlscan' | 'microlink' | 'worker-html' | 'none';
   error?: string;
+}
+
+export interface WorkerCapabilities {
+  redirectUnwrapper: boolean;
+  urlhaus: boolean;
+  urlscanSubmit: boolean;
+  urlscanSearch: boolean;
+  virustotal: boolean;
+}
+
+export interface WorkerHealthResponse {
+  ok: boolean;
+  service?: string;
+  capabilities?: WorkerCapabilities;
+}
+
+export interface VirusTotalSummary {
+  scope: 'url' | 'domain';
+  target: string;
+  malicious: number;
+  suspicious: number;
+  harmless: number;
+  undetected: number;
+  total: number;
+  flaggedBy: string[];
+  reportUrl: string;
+}
+
+export interface UrlhausSummary {
+  listed: boolean;
+  host?: string;
+  urlCount?: number;
+  reference?: string;
+}
+
+export interface UrlscanSummary {
+  status: 'completed' | 'pending' | 'cached';
+  uuid: string;
+  resultUrl: string;
+  screenshotUrl?: string;
+  effectiveUrl?: string;
+  pageTitle?: string;
+  ip?: string;
+  country?: string;
+  asn?: string;
+  asnname?: string;
+  tlsIssuer?: string;
+  stats?: {
+    ips: number;
+    countries: number;
+    domains: number;
+    requests: number;
+  };
+  verdict?: {
+    malicious: boolean;
+    score: number;
+    categories: string[];
+    brands: string[];
+  };
+}
+
+export interface WorkerScanResponse {
+  ok: boolean;
+  submittedUrl: string;
+  finalUrl: string;
+  finalStatus: number | null;
+  hops: Array<{
+    step: number;
+    url: string;
+    host: string;
+    status: number | null;
+    type: string;
+    note: string;
+  }>;
+  htmlMeta?: {
+    title?: string;
+    description?: string;
+    ogImage?: string;
+    robots?: string;
+  };
+  openExternalBrowserFlag?: boolean;
+  virustotal?: VirusTotalSummary | null;
+  urlhaus?: UrlhausSummary | null;
+  urlscan?: UrlscanSummary | null;
 }
 
 export interface DomainIntel {
@@ -59,6 +145,10 @@ export interface LinkAnalysisResult {
   initialIntel: DomainIntel | null;
   finalIntel: DomainIntel | null;
   cloakingDetected?: boolean;
+  workerUsed?: boolean;
+  virustotal?: VirusTotalSummary | null;
+  urlhaus?: UrlhausSummary | null;
+  urlscan?: UrlscanSummary | null;
   scannedAt: string;
 }
 
@@ -718,7 +808,64 @@ async function fetchLinkPreview(targetUrl: string): Promise<LinkPreviewData> {
   }
 }
 
-export async function analyzeLinkSafety(rawInput: string): Promise<LinkAnalysisResult> {
+const WORKER_URL_STORAGE_KEY = 'xeroc_link_checker_worker_url';
+
+export function normalizeWorkerBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+export function getStoredWorkerUrl(): string {
+  if (typeof window === 'undefined') return process.env.NEXT_PUBLIC_LINK_CHECKER_WORKER_URL || '';
+  try {
+    const saved = window.localStorage.getItem(WORKER_URL_STORAGE_KEY);
+    if (saved && saved.trim()) return normalizeWorkerBaseUrl(saved);
+  } catch {
+    // ignore
+  }
+  return normalizeWorkerBaseUrl(process.env.NEXT_PUBLIC_LINK_CHECKER_WORKER_URL || '');
+}
+
+export function setStoredWorkerUrl(url: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const clean = normalizeWorkerBaseUrl(url);
+    if (clean) window.localStorage.setItem(WORKER_URL_STORAGE_KEY, clean);
+    else window.localStorage.removeItem(WORKER_URL_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export async function checkWorkerHealth(workerUrl: string): Promise<WorkerHealthResponse> {
+  const base = normalizeWorkerBaseUrl(workerUrl);
+  if (!base) return { ok: false };
+  const res = await fetchWithTimeout(`${base}/health`, {}, 6000);
+  if (!res.ok) return { ok: false };
+  const data = (await res.json()) as WorkerHealthResponse;
+  return data;
+}
+
+async function fetchWorkerScan(workerUrl: string, targetUrl: string): Promise<WorkerScanResponse | null> {
+  const base = normalizeWorkerBaseUrl(workerUrl);
+  if (!base) return null;
+  try {
+    const res = await fetchWithTimeout(
+      `${base}/scan?url=${encodeURIComponent(targetUrl)}`,
+      {},
+      24000
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as WorkerScanResponse;
+    return data?.ok ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function analyzeLinkSafety(
+  rawInput: string,
+  workerUrl?: string
+): Promise<LinkAnalysisResult> {
   const { url, normalized, dangerousScheme } = normalizeInputUrl(rawInput);
   const nowIso = new Date().toISOString();
 
@@ -782,48 +929,182 @@ export async function analyzeLinkSafety(rawInput: string): Promise<LinkAnalysisR
   const checks: SecurityCheck[] = [...initialHeuristic.checks];
   let totalPenalty = initialHeuristic.penalty;
 
-  // Run live intelligence + preview/redirect resolution in parallel
-  const [initialIntel, preview] = await Promise.all([
+  // Run live intelligence + optional Cloudflare Worker + Microlink preview in parallel
+  const activeWorkerBase = workerUrl ? normalizeWorkerBaseUrl(workerUrl) : '';
+  const [initialIntel, workerData, microlinkPreview] = await Promise.all([
     queryDomainIntel(url),
+    activeWorkerBase ? fetchWorkerScan(activeWorkerBase, url.href) : Promise.resolve(null),
     fetchLinkPreview(url.href),
   ]);
 
   let finalUrlObj = url;
   let finalIntel: DomainIntel = initialIntel;
+  let preview: LinkPreviewData = microlinkPreview;
 
-  if (preview.finalUrl && preview.finalUrl !== url.href) {
-    try {
-      const resolved = new URL(preview.finalUrl);
-      finalUrlObj = resolved;
-      const isCrossDomain =
-        getRegistrableDomain(resolved.hostname) !== getRegistrableDomain(url.hostname);
-
-      if (!redirects.some((r) => r.url === resolved.href)) {
+  // If Cloudflare Worker succeeded, upgrade redirect chain, preview, and threat feeds
+  if (workerData) {
+    if (Array.isArray(workerData.hops) && workerData.hops.length > 0) {
+      const baseReg = getRegistrableDomain(url.hostname);
+      redirects.length = 0;
+      for (const h of workerData.hops) {
         redirects.push({
-          step: redirects.length + 1,
-          url: resolved.href,
-          host: resolved.hostname.toLowerCase(),
-          note: isCrossDomain
-            ? 'Cross-domain redirect destination'
-            : 'Same-domain redirect destination',
-          crossDomain: isCrossDomain,
+          step: h.step,
+          url: h.url,
+          host: h.host,
+          type: h.type,
+          status: h.status,
+          note: h.note,
+          crossDomain: getRegistrableDomain(h.host) !== baseReg,
         });
       }
+    }
 
-      if (isCrossDomain) {
-        checks.push({
-          id: 'cross-redirect',
-          label: 'Cross-Domain Redirect Detected',
-          status: 'info',
-          detail: `Redirects from "${url.hostname}" to "${resolved.hostname}". Final destination scanned separately.`,
-        });
-        const finalHeuristic = runHeuristicChecks(resolved, 'Destination');
-        checks.push(...finalHeuristic.checks);
-        totalPenalty += finalHeuristic.penalty;
-        finalIntel = await queryDomainIntel(resolved);
+    // Prefer urlscan.io screenshot/metadata if available, else Microlink, else Worker HTML meta
+    if (workerData.urlscan?.screenshotUrl) {
+      preview = {
+        source: 'urlscan',
+        title: workerData.urlscan.pageTitle || workerData.htmlMeta?.title || microlinkPreview.title,
+        description: workerData.htmlMeta?.description || microlinkPreview.description,
+        publisher: workerData.urlscan.asnname || microlinkPreview.publisher,
+        logoUrl: microlinkPreview.logoUrl,
+        imageUrl: workerData.htmlMeta?.ogImage || microlinkPreview.imageUrl,
+        screenshotUrl: workerData.urlscan.screenshotUrl,
+        statusCode: workerData.finalStatus ?? microlinkPreview.statusCode,
+        finalUrl: workerData.urlscan.effectiveUrl || workerData.finalUrl,
+      };
+    } else if (workerData.htmlMeta?.title && microlinkPreview.source === 'none') {
+      preview = {
+        source: 'worker-html',
+        title: workerData.htmlMeta.title,
+        description: workerData.htmlMeta.description,
+        imageUrl: workerData.htmlMeta.ogImage,
+        statusCode: workerData.finalStatus ?? undefined,
+        finalUrl: workerData.finalUrl,
+      };
+    }
+
+    const workerEffective = workerData.urlscan?.effectiveUrl || workerData.finalUrl;
+    if (workerEffective) {
+      try {
+        finalUrlObj = new URL(workerEffective);
+      } catch {
+        // ignore
       }
+    }
+
+    if (workerData.openExternalBrowserFlag) {
+      totalPenalty += 22;
+      checks.push({
+        id: 'open-external-browser',
+        label: 'In-App Browser Escape Trick (openExternalBrowser=1)',
+        status: 'warn',
+        detail:
+          'Redirect chain contains "openExternalBrowser=1", commonly used to break out of LINE/messaging app safety wrappers.',
+      });
+    }
+
+    // VirusTotal 70+ Engine integration
+    if (workerData.virustotal) {
+      const vt = workerData.virustotal;
+      if (vt.malicious > 0) {
+        totalPenalty += vt.malicious >= 2 ? 85 : 55;
+        checks.unshift({
+          id: 'virustotal',
+          label: `VirusTotal (${vt.malicious}/${vt.total} Malicious)`,
+          status: 'fail',
+          detail:
+            vt.flaggedBy.length > 0
+              ? `Flagged by: ${vt.flaggedBy.join(', ')}.`
+              : `${vt.malicious} security vendors flagged this ${vt.scope} as malicious.`,
+        });
+      } else if (vt.suspicious > 0) {
+        totalPenalty += 30;
+        checks.unshift({
+          id: 'virustotal',
+          label: `VirusTotal (${vt.suspicious}/${vt.total} Suspicious)`,
+          status: 'warn',
+          detail:
+            vt.flaggedBy.length > 0
+              ? `Marked suspicious by: ${vt.flaggedBy.join(', ')}.`
+              : `${vt.suspicious} security vendors marked this ${vt.scope} as suspicious.`,
+        });
+      } else {
+        checks.unshift({
+          id: 'virustotal',
+          label: `VirusTotal (0/${vt.total} Clean)`,
+          status: 'pass',
+          detail: `No antivirus engines flagged this ${vt.scope} on VirusTotal (${vt.harmless} harmless, ${vt.undetected} undetected).`,
+        });
+      }
+    }
+
+    // URLhaus malware feed
+    if (workerData.urlhaus?.listed) {
+      totalPenalty += 85;
+      checks.unshift({
+        id: 'urlhaus',
+        label: 'URLhaus Active Malware Host',
+        status: 'fail',
+        detail: `Host "${workerData.urlhaus.host}" is listed on abuse.ch URLhaus with ${workerData.urlhaus.urlCount} malware URL(s).`,
+      });
+    } else if (workerData.urlhaus) {
+      checks.push({
+        id: 'urlhaus',
+        label: 'URLhaus Malware Feed',
+        status: 'pass',
+        detail: 'Not listed on abuse.ch URLhaus active malware distribution database.',
+      });
+    }
+
+    // urlscan.io verdict
+    if (workerData.urlscan?.verdict?.malicious) {
+      totalPenalty += 85;
+      checks.unshift({
+        id: 'urlscan-verdict',
+        label: 'urlscan.io Malicious Verdict',
+        status: 'fail',
+        detail: `urlscan.io classified this site as malicious (score: ${workerData.urlscan.verdict.score}).`,
+      });
+    }
+  } else if (preview.finalUrl && preview.finalUrl !== url.href) {
+    try {
+      finalUrlObj = new URL(preview.finalUrl);
     } catch {
-      // ignore invalid resolved URL
+      // ignore
+    }
+  }
+
+  // If final destination is on a different registrable domain, scan it too!
+  const isCrossDomainFinal =
+    getRegistrableDomain(finalUrlObj.hostname) !== getRegistrableDomain(url.hostname);
+
+  if (finalUrlObj.href !== url.href) {
+    if (!redirects.some((r) => r.url === finalUrlObj.href)) {
+      redirects.push({
+        step: redirects.length + 1,
+        url: finalUrlObj.href,
+        host: finalUrlObj.hostname.toLowerCase(),
+        note: isCrossDomainFinal
+          ? 'Cross-domain redirect destination'
+          : 'Same-domain redirect destination',
+        crossDomain: isCrossDomainFinal,
+      });
+    }
+
+    if (isCrossDomainFinal) {
+      checks.push({
+        id: 'cross-redirect',
+        label: 'Cross-Domain Redirect Detected',
+        status: redirects.length >= 3 ? 'warn' : 'info',
+        detail: `Redirects from "${url.hostname}" to "${finalUrlObj.hostname}" (${redirects.length} hops). Final destination scanned separately.`,
+      });
+      if (redirects.length >= 3) {
+        totalPenalty += 15;
+      }
+      const finalHeuristic = runHeuristicChecks(finalUrlObj, 'Destination');
+      checks.push(...finalHeuristic.checks);
+      totalPenalty += finalHeuristic.penalty;
+      finalIntel = await queryDomainIntel(finalUrlObj);
     }
   }
 
@@ -991,6 +1272,10 @@ export async function analyzeLinkSafety(rawInput: string): Promise<LinkAnalysisR
     initialIntel,
     finalIntel,
     cloakingDetected,
+    workerUsed: Boolean(workerData),
+    virustotal: workerData?.virustotal ?? null,
+    urlhaus: workerData?.urlhaus ?? null,
+    urlscan: workerData?.urlscan ?? null,
     scannedAt: nowIso,
   };
 }
