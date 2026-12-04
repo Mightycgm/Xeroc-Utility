@@ -500,7 +500,7 @@ export default {
     const reqUrl = new URL(request.url);
     const path = reqUrl.pathname.replace(/\/+$/, '') || '/';
 
-    if (path === '/' || path === '/health' || path === '/api/health') {
+    if (path === '/health' || path === '/api/health' || (!env.ASSETS && path === '/')) {
       return jsonResponse({
         ok: true,
         service: 'xeroc-link-checker-worker',
@@ -571,6 +571,10 @@ export default {
       });
     }
 
-    return jsonResponse({ error: 'Not found. Use /health or /scan?url=...' }, 404);
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
+    return jsonResponse({ error: 'Not found. Use /api/health or /api/scan?url=...' }, 404);
   },
 };

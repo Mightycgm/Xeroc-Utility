@@ -1,10 +1,10 @@
-const isCfPages = process.env.CF_PAGES === "1";
+const isGithubPages = process.env.GITHUB_ACTIONS === "true";
 
 /** @type {import('next-sitemap').IConfig} */
 module.exports = {
-  siteUrl: isCfPages
-    ? process.env.CF_PAGES_URL || "https://xeroc-utility.pages.dev"
-    : "https://mightycgm.github.io/Xeroc-Utility",
+  siteUrl: isGithubPages
+    ? "https://mightycgm.github.io/Xeroc-Utility"
+    : process.env.SITE_URL || "https://xeroc-utility.workers.dev",
   generateRobotsTxt: true,
   outDir: "./out",
   robotsTxtOptions: {

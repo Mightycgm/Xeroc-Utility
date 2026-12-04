@@ -1,11 +1,10 @@
 import type { NextConfig } from "next";
 
-const isProd = process.env.NODE_ENV === "production";
-const isCfPages = process.env.CF_PAGES === "1";
+const isGithubPages = process.env.GITHUB_ACTIONS === "true";
 
 const nextConfig: NextConfig = {
   output: "export",
-  basePath: isProd && !isCfPages ? "/Xeroc-Utility" : "",
+  basePath: isGithubPages ? "/Xeroc-Utility" : "",
   trailingSlash: true,
   typescript: {
     ignoreBuildErrors: false,
