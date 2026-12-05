@@ -7,6 +7,7 @@ export interface KvPasteRecord {
 }
 
 export interface KvHealthInfo {
+  workerAvailable: boolean;
   kvAvailable: boolean;
   passcodeRequired: boolean;
   turnstileRequired: boolean;
@@ -15,15 +16,28 @@ export interface KvHealthInfo {
 export async function checkKvHealth(): Promise<KvHealthInfo> {
   try {
     const res = await fetch('/api/health');
-    if (!res.ok) return { kvAvailable: false, passcodeRequired: false, turnstileRequired: false };
+    if (!res.ok) {
+      return {
+        workerAvailable: false,
+        kvAvailable: false,
+        passcodeRequired: false,
+        turnstileRequired: false,
+      };
+    }
     const data = await res.json();
     return {
+      workerAvailable: Boolean(data?.ok),
       kvAvailable: Boolean(data?.capabilities?.kvStore),
       passcodeRequired: Boolean(data?.capabilities?.passcodeRequired),
       turnstileRequired: Boolean(data?.capabilities?.turnstile),
     };
   } catch {
-    return { kvAvailable: false, passcodeRequired: false, turnstileRequired: false };
+    return {
+      workerAvailable: false,
+      kvAvailable: false,
+      passcodeRequired: false,
+      turnstileRequired: false,
+    };
   }
 }
 
@@ -66,10 +80,18 @@ export async function fetchKvPaste(id: string): Promise<KvPasteRecord | null> {
 
 export async function createKvShortUrl(params: {
   url: string;
+  provider?: 'isgd' | 'tinyurl' | 'kv';
   alias?: string;
   ttl?: 86400 | 604800 | 2592000;
   passcode?: string;
-}): Promise<{ id: string; shortUrl: string; url: string; ttl: number; createdAt: string }> {
+}): Promise<{
+  id?: string;
+  provider: string;
+  shortUrl: string;
+  url: string;
+  ttl?: number;
+  createdAt: string;
+}> {
   const res = await fetch('/api/shorten', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -81,6 +103,7 @@ export async function createKvShortUrl(params: {
   }
   return {
     id: data.id,
+    provider: data.provider || params.provider || 'isgd',
     shortUrl: data.shortUrl,
     url: data.url,
     ttl: data.ttl,

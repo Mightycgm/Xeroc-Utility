@@ -372,9 +372,15 @@ export default function LogShareTool() {
     <WorkbenchFrame>
       <WorkbenchHeader
         title="Log & Code Share"
-        subtitle="Syntax-highlighted logs and code snippets via instant compressed #hash links or optional JSONBin cloud"
+        subtitle="Syntax-highlighted logs and code snippets via instant compressed #hash links or Cloudflare KV cloud"
         icon="Terminal"
-        meta={mode === 'instant' ? 'Instant Link (No API Key)' : 'Cloud (JSONBin)'}
+        meta={
+          mode === 'instant'
+            ? 'Instant Link (No API Key)'
+            : kvAvailable
+            ? 'Cloudflare KV'
+            : 'Cloud Paste'
+        }
         actions={
           <div className="w-[220px]">
             <Segmented
@@ -396,7 +402,7 @@ export default function LogShareTool() {
           <WorkbenchSection
             title="Sharing Mode & Metadata"
             right={
-              mode === 'cloud' ? (
+              mode === 'cloud' && !kvAvailable ? (
                 <Link
                   href="/settings"
                   className="inline-flex items-center gap-1 font-mono text-xs text-[var(--primary)] hover:underline"
@@ -417,7 +423,7 @@ export default function LogShareTool() {
                   onChange={setMode}
                   options={[
                     { value: 'instant', label: 'Instant Link (No API Key)' },
-                    { value: 'cloud', label: 'Cloud (JSONBin)' },
+                    { value: 'cloud', label: kvAvailable ? 'Cloud (Cloudflare KV)' : 'Cloud (KV / JSONBin)' },
                   ]}
                   columns={2}
                 />
@@ -536,7 +542,9 @@ export default function LogShareTool() {
                   ? 'Generating Share Link...'
                   : mode === 'instant'
                     ? 'Generate Instant Compressed Link'
-                    : 'Upload to JSONBin & Create Link'}
+                    : kvAvailable
+                    ? 'Upload to Cloudflare KV & Create Link'
+                    : 'Upload to Cloud & Create Link'}
               </button>
 
               {error && (

@@ -290,9 +290,15 @@ export default function TextShareTool() {
     <WorkbenchFrame>
       <WorkbenchHeader
         title="Text Share"
-        subtitle="Create self-contained compressed #hash links or cloud JSONBin pastes"
+        subtitle="Create self-contained compressed #hash links or Cloudflare KV cloud pastes"
         icon="Share2"
-        meta={mode === 'instant' ? 'Zero-Server Hash' : 'JSONBin Cloud'}
+        meta={
+          mode === 'instant'
+            ? 'Zero-Server Hash'
+            : kvAvailable
+            ? 'Cloudflare KV'
+            : 'Cloud Paste'
+        }
       />
 
       {/* Mode Switcher */}
@@ -304,7 +310,7 @@ export default function TextShareTool() {
             columns={2}
             options={[
               { value: 'instant', label: 'Instant Link (No API Key)' },
-              { value: 'cloud', label: 'Cloud (JSONBin)' },
+              { value: 'cloud', label: kvAvailable ? 'Cloud (Cloudflare KV)' : 'Cloud (KV / JSONBin)' },
             ]}
           />
         </div>
@@ -502,7 +508,7 @@ export default function TextShareTool() {
       {/* Mode 2: Cloud (JSONBin) */}
       {mode === 'cloud' && (
         <WorkbenchSection
-          title="JSONBin.io Cloud Paste"
+          title={kvAvailable ? 'Cloudflare KV Paste' : 'Cloud Paste (KV / JSONBin)'}
           right={
             <div className="w-56">
               <Segmented

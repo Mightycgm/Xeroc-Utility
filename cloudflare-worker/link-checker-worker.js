@@ -1030,14 +1030,11 @@ export default {
     }
 
     // ------------------------------------------------------------------
-    // Hardened KV URL Shortener API: POST /api/shorten & GET /s/:id
+    // Hardened URL Shortener API: POST /api/shorten (is.gd / TinyURL / KV) & GET /s/:id
     // ------------------------------------------------------------------
     if (path === '/api/shorten' && request.method === 'POST') {
       if (origin && !isAllowedOrigin(origin)) {
         return jsonResponse({ error: 'Origin not allowed' }, 403, '');
-      }
-      if (!env.SHARE_KV) {
-        return jsonResponse({ error: 'Cloudflare KV (SHARE_KV) is not bound on this Worker.' }, 503, origin);
       }
 
       const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
@@ -1059,8 +1056,15 @@ export default {
         return jsonResponse({ error: 'Invalid JSON payload.' }, 400, origin);
       }
 
-      if (env.WRITE_PASSCODE && body?.passcode !== env.WRITE_PASSCODE) {
-        return jsonResponse({ error: 'Invalid or missing write passcode.' }, 401, origin);
+      const provider = ['isgd', 'tinyurl', 'kv'].includes(body?.provider) ? body.provider : 'isgd';
+
+      if (provider === 'kv') {
+        if (!env.SHARE_KV) {
+          return jsonResponse({ error: 'Cloudflare KV (SHARE_KV) is not bound on this Worker.' }, 503, origin);
+        }
+        if (env.WRITE_PASSCODE && body?.passcode !== env.WRITE_PASSCODE) {
+          return jsonResponse({ error: 'Invalid or missing write passcode.' }, 401, origin);
+        }
       }
 
       const turnstileOk = await verifyTurnstileIfConfigured(body?.turnstileToken, clientIp, env);
@@ -1093,6 +1097,86 @@ export default {
         );
       }
 
+      const createdAt = new Date().toISOString();
+
+      // Provider 1: is.gd (ultra-short ~20 chars, supports custom alias, auto-fallback to TinyURL)
+      if (provider === 'isgd') {
+        const cleanAlias =
+          typeof body?.alias === 'string' ? body.alias.trim().replace(/[^a-zA-Z0-9_]/g, '') : '';
+        if (cleanAlias && (cleanAlias.length < 5 || cleanAlias.length > 30)) {
+          return jsonResponse(
+            { error: 'is.gd custom alias must be 5-30 alphanumeric/underscore characters.' },
+            400,
+            origin
+          );
+        }
+        const isgdEndpoint =
+          `https://is.gd/create.php?format=json&url=${encodeURIComponent(parsed.href)}` +
+          (cleanAlias ? `&shorturl=${encodeURIComponent(cleanAlias)}` : '');
+        try {
+          const isgdRes = await fetchTimeout(isgdEndpoint, { headers: { Accept: 'application/json' } }, 6000);
+          const isgdData = await isgdRes.json().catch(() => null);
+          if (isgdRes.ok && isgdData?.shorturl && /^https?:\/\//i.test(isgdData.shorturl)) {
+            return jsonResponse(
+              { ok: true, provider: 'isgd', shortUrl: isgdData.shorturl, url: parsed.href, createdAt },
+              201,
+              origin,
+              { 'Cache-Control': 'no-store' }
+            );
+          }
+          if (cleanAlias && isgdData?.errormessage) {
+            return jsonResponse({ error: `is.gd: ${isgdData.errormessage}` }, 409, origin);
+          }
+        } catch {
+          // fall through to TinyURL fallback
+        }
+
+        // Automatic fallback to TinyURL if is.gd is unavailable
+        try {
+          const tinyRes = await fetchTimeout(
+            `https://tinyurl.com/api-create.php?url=${encodeURIComponent(parsed.href)}`,
+            {},
+            6000
+          );
+          const tinyText = (await tinyRes.text()).trim();
+          if (tinyRes.ok && /^https:\/\/tinyurl\.com\//i.test(tinyText)) {
+            return jsonResponse(
+              { ok: true, provider: 'tinyurl', shortUrl: tinyText, url: parsed.href, createdAt },
+              201,
+              origin,
+              { 'Cache-Control': 'no-store' }
+            );
+          }
+        } catch {
+          // fall through
+        }
+        return jsonResponse({ error: 'Shortener service temporarily unavailable. Try again.' }, 502, origin);
+      }
+
+      // Provider 2: TinyURL (~28 chars)
+      if (provider === 'tinyurl') {
+        try {
+          const tinyRes = await fetchTimeout(
+            `https://tinyurl.com/api-create.php?url=${encodeURIComponent(parsed.href)}`,
+            {},
+            6000
+          );
+          const tinyText = (await tinyRes.text()).trim();
+          if (tinyRes.ok && /^https:\/\/tinyurl\.com\//i.test(tinyText)) {
+            return jsonResponse(
+              { ok: true, provider: 'tinyurl', shortUrl: tinyText, url: parsed.href, createdAt },
+              201,
+              origin,
+              { 'Cache-Control': 'no-store' }
+            );
+          }
+        } catch {
+          // ignore
+        }
+        return jsonResponse({ error: 'TinyURL service temporarily unavailable.' }, 502, origin);
+      }
+
+      // Provider 3: Cloudflare KV (/s/:id with Safe Interstitial Preview)
       let id = '';
       if (typeof body?.alias === 'string' && body.alias.trim()) {
         const cleanAlias = body.alias.trim();
@@ -1109,7 +1193,6 @@ export default {
       }
 
       const ttl = ALLOWED_SHORT_TTLS.has(Number(body?.ttl)) ? Number(body.ttl) : 604800;
-      const createdAt = new Date().toISOString();
 
       await env.SHARE_KV.put(
         `short:${id}`,
@@ -1119,7 +1202,7 @@ export default {
 
       const shortUrl = `${reqUrl.origin}/s/${id}`;
       return jsonResponse(
-        { ok: true, id, shortUrl, url: parsed.href, ttl, createdAt },
+        { ok: true, provider: 'kv', id, shortUrl, url: parsed.href, ttl, createdAt },
         201,
         origin,
         { 'Cache-Control': 'no-store' }

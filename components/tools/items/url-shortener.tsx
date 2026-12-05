@@ -38,7 +38,8 @@ export default function UrlShortenerTool() {
   const [url, setUrl] = useState('');
   const [alias, setAlias] = useState('');
   const [shortUrl, setShortUrl] = useState('');
-  const [shortMode, setShortMode] = useState<'self' | 'cloud'>('self');
+  const [shortMode, setShortMode] = useState<'short' | 'kv' | 'self'>('short');
+  const [workerAvailable, setWorkerAvailable] = useState(true);
   const [kvAvailable, setKvAvailable] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -54,7 +55,13 @@ export default function UrlShortenerTool() {
 
   // Check URL parameters for redirect on mount
   useEffect(() => {
-    void checkKvHealth().then((h) => setKvAvailable(h.kvAvailable));
+    void checkKvHealth().then((h) => {
+      setWorkerAvailable(h.workerAvailable);
+      setKvAvailable(h.kvAvailable);
+      if (!h.workerAvailable) {
+        setShortMode('self');
+      }
+    });
 
     const params = new URLSearchParams(window.location.search);
     const toParam = params.get('to') || params.get('go') || params.get('url') || params.get('r');
@@ -152,17 +159,37 @@ export default function UrlShortenerTool() {
           finalUrl += `&alias=${encodeURIComponent(alias.trim())}`;
         }
         setShortUrl(finalUrl);
-        saveToHistory(targetUrl, finalUrl, 'Self-Hosted (Local)');
-      } else {
-        if (!kvAvailable) {
+        saveToHistory(targetUrl, finalUrl, 'Encoded Local (?to=)');
+      } else if (shortMode === 'short') {
+        if (!workerAvailable) {
           setError(
-            'Cloud Short Links require Cloudflare KV (SHARE_KV) binding on your Worker. Switch to Self-Hosted mode or bind SHARE_KV in Cloudflare Settings.'
+            'Ultra-Short mode requires the Cloudflare Worker backend (/api/shorten). Switch to Encoded Local or open UtilityHub on Cloudflare.'
           );
           setLoading(false);
           return;
         }
         const created = await createKvShortUrl({
           url: targetUrl,
+          provider: 'isgd',
+          alias: alias.trim() || undefined,
+        });
+        setShortUrl(created.shortUrl);
+        saveToHistory(
+          targetUrl,
+          created.shortUrl,
+          created.provider === 'tinyurl' ? 'TinyURL' : 'is.gd (Ultra-Short)'
+        );
+      } else {
+        if (!kvAvailable) {
+          setError(
+            'Safe Preview (/s/) requires Cloudflare KV (SHARE_KV) binding on your Worker. Use Ultra-Short (is.gd) or bind SHARE_KV in Cloudflare Settings.'
+          );
+          setLoading(false);
+          return;
+        }
+        const created = await createKvShortUrl({
+          url: targetUrl,
+          provider: 'kv',
           alias: alias.trim() || undefined,
           ttl: 604800,
         });
@@ -274,9 +301,15 @@ export default function UrlShortenerTool() {
     <WorkbenchFrame>
       <WorkbenchHeader
         title="URL Shortener"
-        subtitle="Create self-contained stateless links (?to=) or cloud short IDs (?id=) with QR preview"
+        subtitle="Create ultra-short links (is.gd / TinyURL), safe preview links (/s/) or stateless encoded links with QR"
         icon="Link2"
-        meta={shortMode === 'self' ? 'Stateless Local' : 'Cloud Short ID'}
+        meta={
+          shortMode === 'short'
+            ? 'Ultra-Short (is.gd)'
+            : shortMode === 'kv'
+            ? 'Cloudflare KV (/s/)'
+            : 'Encoded Local'
+        }
       />
 
       <WorkbenchSplit
@@ -286,13 +319,14 @@ export default function UrlShortenerTool() {
               <div className="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--muted-fg)] mb-2">
                 Shortening Engine
               </div>
-              <Segmented<'self' | 'cloud'>
+              <Segmented<'short' | 'kv' | 'self'>
                 value={shortMode}
                 onChange={setShortMode}
-                columns={2}
+                columns={3}
                 options={[
-                  { value: 'self', label: '100% Local (Never Expires)' },
-                  { value: 'cloud', label: 'Cloud Short ID (JSONBin)' },
+                  { value: 'short', label: 'Ultra-Short (is.gd)' },
+                  { value: 'kv', label: 'Safe Preview (/s/)' },
+                  { value: 'self', label: 'Encoded Local (?to=)' },
                 ]}
               />
             </div>
@@ -346,7 +380,9 @@ export default function UrlShortenerTool() {
             {shortUrl && (
               <div className="border border-[var(--border-strong)] bg-[var(--bg)] p-4 space-y-3">
                 <div className="flex items-center justify-between font-mono text-[11px] uppercase tracking-wider">
-                  <span className="text-[var(--muted-fg)]">Generated Short Link</span>
+                  <span className="text-[var(--muted-fg)]">
+                    Generated Short Link ({shortUrl.length} chars)
+                  </span>
                   <span className="text-[var(--success)] font-semibold">Ready to share</span>
                 </div>
                 <input
