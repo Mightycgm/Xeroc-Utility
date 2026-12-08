@@ -1,0 +1,18 @@
+{
+  "name": "UtilityHub by Xeroc",
+  "short_name": "UtilityHub",
+  "description": "61 local-first browser tools for Colour, Images, Audio/Video, PDF, Security, Dev Tools, QR/Barcodes, and Calculators.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "theme_color": "#e11d2e",
+  "background_color": "#09090b",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

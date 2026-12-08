@@ -58,6 +58,7 @@ const TOOL_COMPONENTS: Record<string, ComponentType> = {
   'pdf-rotate-crop': dynamic(() => import('./items/pdf-rotate-crop'), { ssr: false, loading: ToolLoadingFallback }),
   'pdf-page-numberer': dynamic(() => import('./items/pdf-page-numberer'), { ssr: false, loading: ToolLoadingFallback }),
   'pdf-compressor': dynamic(() => import('./items/pdf-compressor'), { ssr: false, loading: ToolLoadingFallback }),
+  'pdf-security': dynamic(() => import('./items/pdf-security'), { ssr: false, loading: ToolLoadingFallback }),
 
   'cron-builder': dynamic(() => import('./items/cron-builder'), { ssr: false, loading: ToolLoadingFallback }),
   'http-status': dynamic(() => import('./items/http-status'), { ssr: false, loading: ToolLoadingFallback }),
@@ -66,6 +67,8 @@ const TOOL_COMPONENTS: Record<string, ComponentType> = {
   'tailwind-cheatsheet': dynamic(() => import('./items/tailwind-cheatsheet'), { ssr: false, loading: ToolLoadingFallback }),
   'uuid-genny': dynamic(() => import('./items/uuid-genny'), { ssr: false, loading: ToolLoadingFallback }),
   'log-share': dynamic(() => import('./items/log-share'), { ssr: false, loading: ToolLoadingFallback }),
+  'regex-tester': dynamic(() => import('./items/regex-tester'), { ssr: false, loading: ToolLoadingFallback }),
+  'data-converter': dynamic(() => import('./items/data-converter'), { ssr: false, loading: ToolLoadingFallback }),
 
   'qr-genny': dynamic(() => import('./items/qr-genny'), { ssr: false, loading: ToolLoadingFallback }),
   'code-genny': dynamic(() => import('./items/code-genny'), { ssr: false, loading: ToolLoadingFallback }),
@@ -74,6 +77,8 @@ const TOOL_COMPONENTS: Record<string, ComponentType> = {
   'markdown-writer': dynamic(() => import('./items/markdown-writer'), { ssr: false, loading: ToolLoadingFallback }),
   'url-shortener': dynamic(() => import('./items/url-shortener'), { ssr: false, loading: ToolLoadingFallback }),
   'link-checker': dynamic(() => import('./items/link-checker'), { ssr: false, loading: ToolLoadingFallback }),
+  'security-workbench': dynamic(() => import('./items/security-workbench'), { ssr: false, loading: ToolLoadingFallback }),
+  'zip-inspector': dynamic(() => import('./items/zip-inspector'), { ssr: false, loading: ToolLoadingFallback }),
 
   'algebra-calc': dynamic(() => import('./items/algebra-calc'), { ssr: false, loading: ToolLoadingFallback }),
   'base-converter': dynamic(() => import('./items/base-converter'), { ssr: false, loading: ToolLoadingFallback }),

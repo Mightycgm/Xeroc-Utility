@@ -79,9 +79,16 @@ export interface CompressionResult {
   pageCount: number;
 }
 
+function getPdfBasePath(): string {
+  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/Xeroc-Utility')) {
+    return '/Xeroc-Utility';
+  }
+  return '';
+}
+
 async function loadPdfJs() {
   const pdfjs = await import('pdfjs-dist');
-  pdfjs.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
+  pdfjs.GlobalWorkerOptions.workerSrc = `${getPdfBasePath()}/pdfjs/pdf.worker.min.mjs`;
   return pdfjs;
 }
 

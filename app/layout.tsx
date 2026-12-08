@@ -1,14 +1,17 @@
 import type { Metadata } from 'next';
 import './globals.css';
 import AppShell from '@/components/layout/AppShell';
+import ServiceWorkerRegistrar from '@/components/layout/ServiceWorkerRegistrar';
+
+const basePath = process.env.GITHUB_ACTIONS === 'true' ? '/Xeroc-Utility' : '';
 
 export const metadata: Metadata = {
   title: {
-    default: 'UtilityHub by Xeroc — 56 Privacy-First Tools',
+    default: 'UtilityHub by Xeroc — 61 Privacy-First Tools',
     template: '%s | UtilityHub',
   },
   description:
-    'UtilityHub by Xeroc: 56 local-first browser tools for Colour, Images, Audio/Video, PDF, Typography, Dev Tools, QR/Barcodes, and Calculators.',
+    'UtilityHub by Xeroc: 61 local-first browser tools for Colour, Images, Audio/Video, PDF, Security, Typography, Dev Tools, QR/Barcodes, and Calculators.',
   authors: [{ name: 'Xeroc' }],
   creator: 'Xeroc',
   openGraph: {
@@ -16,8 +19,8 @@ export const metadata: Metadata = {
     locale: 'en_US',
     url: 'https://mightycgm.github.io/Xeroc-Utility',
     siteName: 'UtilityHub',
-    title: 'UtilityHub by Xeroc — 56 Privacy-First Tools',
-    description: '56 local-first browser tools running completely client-side.',
+    title: 'UtilityHub by Xeroc — 61 Privacy-First Tools',
+    description: '61 local-first browser tools running completely client-side.',
   },
   robots: {
     index: true,
@@ -29,6 +32,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
+        <link rel="manifest" href={`${basePath}/manifest.json`} />
+        <meta name="theme-color" content="#e11d2e" />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="" />
         <link
@@ -42,6 +47,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         />
       </head>
       <body className="antialiased">
+        <ServiceWorkerRegistrar />
         <AppShell>{children}</AppShell>
       </body>
     </html>

@@ -1,7 +1,16 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Gauge, Loader2, Trash2, Volume2 } from 'lucide-react';
+import {
+  Download,
+  FastForward,
+  Gauge,
+  Loader2,
+  Repeat,
+  Scissors,
+  Trash2,
+  Volume2,
+} from 'lucide-react';
 import {
   DropZone,
   Segmented,
@@ -21,10 +30,31 @@ import {
   encodeWav,
   extractPeaks,
   formatTimestamp,
+  peakDb,
+  rmsDb,
   type AudioAnalysis,
 } from '@/lib/engines/media';
 
 type TargetPeak = '-0.1' | '-1' | '-3';
+
+interface DspOptions {
+  enableNormalize: boolean;
+  targetPeakDb: number;
+  removeSilence: boolean;
+  silenceThresholdDb: number;
+  reverseAudio: boolean;
+  playbackRate: number;
+}
+
+interface DspResult {
+  channels: Float32Array[];
+  sampleRate: number;
+  duration: number;
+  removedSilenceSec: number;
+  peakDb: number;
+  rmsDb: number;
+  appliedGainDb: number;
+}
 
 function formatDb(value: number, unit = 'dBFS'): string {
   if (!Number.isFinite(value)) return `-inf ${unit}`;
@@ -36,21 +66,224 @@ function formatSignedDb(value: number): string {
   return `${value >= 0 ? '+' : ''}${value.toFixed(1)} dB`;
 }
 
+function stripSilenceChannels(
+  channels: Float32Array[],
+  sampleRate: number,
+  thresholdDb: number,
+): { channels: Float32Array[]; removedSec: number } {
+  const totalFrames = channels[0]?.length ?? 0;
+  if (totalFrames === 0) return { channels, removedSec: 0 };
+
+  const thresholdLin = dbToGain(thresholdDb);
+  const windowFrames = Math.max(1, Math.floor(sampleRate * 0.01)); // 10 ms analysis window
+  const windowCount = Math.ceil(totalFrames / windowFrames);
+  const active = new Uint8Array(windowCount);
+
+  for (let w = 0; w < windowCount; w++) {
+    const start = w * windowFrames;
+    const end = Math.min(totalFrames, start + windowFrames);
+    let maxAbs = 0;
+    for (const ch of channels) {
+      for (let i = start; i < end; i++) {
+        const a = Math.abs(ch[i]!);
+        if (a > maxAbs) maxAbs = a;
+      }
+    }
+    if (maxAbs >= thresholdLin) {
+      active[w] = 1;
+    }
+  }
+
+  // Keep 60 ms padding around active audio and bridge short gaps < 200 ms
+  const padWindows = 6;
+  const minSilenceWindows = 20;
+  const keep = new Uint8Array(windowCount);
+
+  for (let w = 0; w < windowCount; w++) {
+    if (active[w]) {
+      const lo = Math.max(0, w - padWindows);
+      const hi = Math.min(windowCount - 1, w + padWindows);
+      for (let k = lo; k <= hi; k++) keep[k] = 1;
+    }
+  }
+
+  // Bridge brief silent gaps shorter than minSilenceWindows
+  let gapStart = -1;
+  for (let w = 0; w <= windowCount; w++) {
+    const isKeep = w < windowCount ? keep[w] === 1 : true;
+    if (!isKeep && gapStart === -1) {
+      gapStart = w;
+    } else if (isKeep && gapStart !== -1) {
+      if (w - gapStart < minSilenceWindows) {
+        for (let k = gapStart; k < w; k++) keep[k] = 1;
+      }
+      gapStart = -1;
+    }
+  }
+
+  // Count kept frames
+  let keptFrames = 0;
+  for (let w = 0; w < windowCount; w++) {
+    if (keep[w]) {
+      const start = w * windowFrames;
+      keptFrames += Math.min(totalFrames, start + windowFrames) - start;
+    }
+  }
+
+  // If everything was below threshold, avoid returning an empty 0-frame clip
+  if (keptFrames === 0 || keptFrames === totalFrames) {
+    return { channels, removedSec: 0 };
+  }
+
+  const fadeFrames = Math.min(Math.floor(sampleRate * 0.005), 256); // 5 ms edge de-click
+  const outChannels = channels.map(() => new Float32Array(keptFrames));
+  let writePos = 0;
+  let w = 0;
+
+  while (w < windowCount) {
+    if (!keep[w]) {
+      w++;
+      continue;
+    }
+    const segStartWin = w;
+    while (w < windowCount && keep[w]) w++;
+    const segStart = segStartWin * windowFrames;
+    const segEnd = Math.min(totalFrames, w * windowFrames);
+    const segLen = segEnd - segStart;
+
+    for (let c = 0; c < channels.length; c++) {
+      const src = channels[c]!;
+      const dst = outChannels[c]!;
+      dst.set(src.subarray(segStart, segEnd), writePos);
+
+      // Gentle edge fade at cut boundaries
+      if (segStart > 0) {
+        const fLen = Math.min(fadeFrames, segLen);
+        for (let i = 0; i < fLen; i++) {
+          dst[writePos + i] = dst[writePos + i]! * (i / fLen);
+        }
+      }
+      if (segEnd < totalFrames) {
+        const fLen = Math.min(fadeFrames, segLen);
+        for (let i = 0; i < fLen; i++) {
+          dst[writePos + segLen - 1 - i] = dst[writePos + segLen - 1 - i]! * (i / fLen);
+        }
+      }
+    }
+    writePos += segLen;
+  }
+
+  return {
+    channels: outChannels,
+    removedSec: (totalFrames - keptFrames) / sampleRate,
+  };
+}
+
+function reverseChannels(channels: Float32Array[]): Float32Array[] {
+  return channels.map((ch) => {
+    const out = new Float32Array(ch.length);
+    const last = ch.length - 1;
+    for (let i = 0; i < ch.length; i++) {
+      out[i] = ch[last - i]!;
+    }
+    return out;
+  });
+}
+
+function resampleRateChannels(channels: Float32Array[], rate: number): Float32Array[] {
+  if (Math.abs(rate - 1) < 0.001) return channels;
+  const inLen = channels[0]?.length ?? 0;
+  if (inLen === 0) return channels;
+  const outLen = Math.max(1, Math.round(inLen / rate));
+
+  return channels.map((src) => {
+    const dst = new Float32Array(outLen);
+    const maxIdx = inLen - 1;
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * rate;
+      const i0 = Math.min(maxIdx, Math.floor(pos));
+      const i1 = Math.min(maxIdx, i0 + 1);
+      const frac = pos - i0;
+      dst[i] = src[i0]! + (src[i1]! - src[i0]!) * frac;
+    }
+    return dst;
+  });
+}
+
+function processAudioDsp(buffer: AudioBuffer, opts: DspOptions): DspResult {
+  let working: Float32Array[] = channelsOf(buffer).map((ch) => new Float32Array(ch));
+  let removedSilenceSec = 0;
+
+  if (opts.removeSilence) {
+    const stripped = stripSilenceChannels(working, buffer.sampleRate, opts.silenceThresholdDb);
+    working = stripped.channels;
+    removedSilenceSec = stripped.removedSec;
+  }
+
+  if (opts.reverseAudio) {
+    working = reverseChannels(working);
+  }
+
+  if (Math.abs(opts.playbackRate - 1) >= 0.001) {
+    working = resampleRateChannels(working, opts.playbackRate);
+  }
+
+  const prePeak = peakDb(working);
+  const appliedGainDb = opts.enableNormalize
+    ? computePeakNormalizeGainDb(prePeak.peakDb, opts.targetPeakDb)
+    : 0;
+  const gainLin = dbToGain(appliedGainDb);
+
+  if (Math.abs(gainLin - 1) >= 0.0001) {
+    working = working.map((ch) => {
+      const out = new Float32Array(ch.length);
+      for (let i = 0; i < ch.length; i++) {
+        out[i] = Math.max(-1, Math.min(1, ch[i]! * gainLin));
+      }
+      return out;
+    });
+  }
+
+  const postPeak = peakDb(working);
+  const postRms = rmsDb(working);
+  const frames = working[0]?.length ?? 0;
+
+  return {
+    channels: working,
+    sampleRate: buffer.sampleRate,
+    duration: frames / buffer.sampleRate,
+    removedSilenceSec,
+    peakDb: postPeak.peakDb,
+    rmsDb: postRms.rmsDb,
+    appliedGainDb,
+  };
+}
+
 export default function AudioNormaliser() {
   const [file, setFile] = useState<File | null>(null);
   const [sourceUrl, setSourceUrl] = useState<string>('');
   const [buffer, setBuffer] = useState<AudioBuffer | null>(null);
   const [analysis, setAnalysis] = useState<AudioAnalysis | null>(null);
   const [decoding, setDecoding] = useState(false);
-  const [normalising, setNormalising] = useState(false);
+  const [processing, setProcessing] = useState(false);
   const [error, setError] = useState('');
 
+  // Normalization + Web Audio DSP controls
+  const [enableNormalize, setEnableNormalize] = useState(true);
   const [targetPeak, setTargetPeak] = useState<TargetPeak>('-1');
+  const [removeSilence, setRemoveSilence] = useState(false);
+  const [silenceThresholdDb, setSilenceThresholdDb] = useState(-42);
+  const [reverseAudio, setReverseAudio] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1.0);
+
   const [resultBlob, setResultBlob] = useState<Blob | null>(null);
   const [resultUrl, setResultUrl] = useState<string>('');
-  const [resultAnalysis, setResultAnalysis] = useState<{ peakDb: number; rmsDb: number } | null>(
-    null,
-  );
+  const [resultStats, setResultStats] = useState<{
+    peakDb: number;
+    rmsDb: number;
+    duration: number;
+    removedSilenceSec: number;
+  } | null>(null);
 
   const beforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const afterCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -73,7 +306,7 @@ export default function AudioNormaliser() {
     }
     setResultUrl('');
     setResultBlob(null);
-    setResultAnalysis(null);
+    setResultStats(null);
   }, []);
 
   useEffect(() => {
@@ -127,20 +360,31 @@ export default function AudioNormaliser() {
     [releaseSource, releaseResult],
   );
 
-  const gainDb = useMemo(() => {
-    if (!analysis) return 0;
-    return computePeakNormalizeGainDb(analysis.peakDb, Number(targetPeak));
-  }, [analysis, targetPeak]);
-
-  const gainLinear = useMemo(() => dbToGain(gainDb), [gainDb]);
-
-  const peaks = useMemo(() => {
+  // Live DSP preview computation
+  const dspPreview = useMemo(() => {
     if (!buffer) return null;
-    return extractPeaks(channelsOf(buffer), 160);
+    return processAudioDsp(buffer, {
+      enableNormalize,
+      targetPeakDb: Number(targetPeak),
+      removeSilence,
+      silenceThresholdDb,
+      reverseAudio,
+      playbackRate,
+    });
+  }, [buffer, enableNormalize, targetPeak, removeSilence, silenceThresholdDb, reverseAudio, playbackRate]);
+
+  const beforePeaks = useMemo(() => {
+    if (!buffer) return null;
+    return extractPeaks(channelsOf(buffer), 200);
   }, [buffer]);
 
+  const afterPeaks = useMemo(() => {
+    if (!dspPreview) return null;
+    return extractPeaks(dspPreview.channels, 200);
+  }, [dspPreview]);
+
   const paintCanvases = useCallback(() => {
-    if (!peaks) return;
+    if (!beforePeaks || !afterPeaks) return;
     const styles = getComputedStyle(document.documentElement);
     const mutedFg = styles.getPropertyValue('--muted-fg').trim() || '#a1a1aa';
     const primary = styles.getPropertyValue('--primary').trim() || '#e11d2e';
@@ -148,7 +392,7 @@ export default function AudioNormaliser() {
     const warning = styles.getPropertyValue('--warning').trim() || '#f59e0b';
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
 
-    const render = (canvas: HTMLCanvasElement | null, color: string, gain: number) => {
+    const render = (canvas: HTMLCanvasElement | null, peaks: typeof beforePeaks, color: string) => {
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
       const w = Math.max(200, Math.floor(rect.width || 560));
@@ -165,14 +409,14 @@ export default function AudioNormaliser() {
         color,
         centerLineColor: border,
         clipColor: warning,
-        gain,
+        gain: 1,
       });
       ctx.restore();
     };
 
-    render(beforeCanvasRef.current, mutedFg, 1);
-    render(afterCanvasRef.current, primary, gainLinear);
-  }, [peaks, gainLinear]);
+    render(beforeCanvasRef.current, beforePeaks, mutedFg);
+    render(afterCanvasRef.current, afterPeaks, primary);
+  }, [beforePeaks, afterPeaks]);
 
   useEffect(() => {
     paintCanvases();
@@ -183,36 +427,44 @@ export default function AudioNormaliser() {
     return () => obs.disconnect();
   }, [paintCanvases]);
 
-  const handleNormalise = useCallback(async () => {
-    if (!buffer || !analysis || normalising) return;
-    setNormalising(true);
+  const handleRender = useCallback(async () => {
+    if (!dspPreview || processing) return;
+    setProcessing(true);
     setError('');
     releaseResult();
 
     try {
       await new Promise((r) => setTimeout(r, 0));
-      const wav = encodeWav(channelsOf(buffer), buffer.sampleRate, gainLinear);
+      const wav = encodeWav(dspPreview.channels, dspPreview.sampleRate, 1);
       const blob = new Blob([wav], { type: 'audio/wav' });
       const nextResUrl = URL.createObjectURL(blob);
       resultUrlRef.current = nextResUrl;
       setResultBlob(blob);
       setResultUrl(nextResUrl);
-      setResultAnalysis({
-        peakDb: Number.isFinite(analysis.peakDb) ? analysis.peakDb + gainDb : -Infinity,
-        rmsDb: Number.isFinite(analysis.rmsDb) ? analysis.rmsDb + gainDb : -Infinity,
+      setResultStats({
+        peakDb: dspPreview.peakDb,
+        rmsDb: dspPreview.rmsDb,
+        duration: dspPreview.duration,
+        removedSilenceSec: dspPreview.removedSilenceSec,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to normalise audio.');
+      setError(err instanceof Error ? err.message : 'Failed to render processed audio.');
     } finally {
-      setNormalising(false);
+      setProcessing(false);
     }
-  }, [buffer, analysis, normalising, gainLinear, gainDb, releaseResult]);
+  }, [dspPreview, processing, releaseResult]);
 
   const handleDownload = useCallback(() => {
     if (!resultBlob || !file) return;
     const base = file.name.replace(/\.[^.]+$/, '') || 'audio';
-    downloadBlob(resultBlob, `${base}-normalised.wav`);
-  }, [resultBlob, file]);
+    const tags: string[] = [];
+    if (enableNormalize) tags.push('norm');
+    if (removeSilence) tags.push('trimmed');
+    if (reverseAudio) tags.push('rev');
+    if (Math.abs(playbackRate - 1) >= 0.01) tags.push(`${playbackRate.toFixed(2)}x`);
+    const suffix = tags.length > 0 ? tags.join('-') : 'processed';
+    downloadBlob(resultBlob, `${base}-${suffix}.wav`);
+  }, [resultBlob, file, enableNormalize, removeSilence, reverseAudio, playbackRate]);
 
   const handleClear = useCallback(() => {
     tokenRef.current++;
@@ -222,7 +474,7 @@ export default function AudioNormaliser() {
     setBuffer(null);
     setAnalysis(null);
     setDecoding(false);
-    setNormalising(false);
+    setProcessing(false);
     setError('');
   }, [releaseSource, releaseResult]);
 
@@ -235,8 +487,8 @@ export default function AudioNormaliser() {
   return (
     <WorkbenchFrame>
       <WorkbenchHeader
-        title="Audio Normaliser"
-        subtitle="Inspect peak dBFS & RMS loudness, preview gain-adjusted waveform, and export 16-bit WAV"
+        title="Audio Normaliser & DSP"
+        subtitle="Peak normalization, silence removal, reverse audio, playback speed DSP & live waveform canvas"
         icon="Gauge"
         meta={metaLabel}
         actions={
@@ -257,7 +509,7 @@ export default function AudioNormaliser() {
                 accept="audio/*,.mp3,.wav,.m4a,.ogg,.flac"
                 onFiles={handleFiles}
                 label="Drop an audio file here, click to browse, or paste (Ctrl+V)"
-                hint="Supports MP3, WAV, M4A, OGG, FLAC — peak-normalised locally"
+                hint="Supports MP3, WAV, M4A, OGG, FLAC — Web Audio DSP processed locally"
               />
             ) : (
               <>
@@ -272,12 +524,16 @@ export default function AudioNormaliser() {
                 </div>
 
                 <div className="border border-[var(--border)] bg-[var(--bg)] p-3 space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--muted-fg)]">
                       Before Waveform
                     </span>
                     <span className="font-mono text-[11px] text-[var(--muted-fg)] tabular-nums">
-                      {analysis ? `Peak ${formatDb(analysis.peakDb)} · RMS ${formatDb(analysis.rmsDb)}` : decoding ? 'Analysing...' : ''}
+                      {analysis
+                        ? `${formatTimestamp(analysis.duration * 1000, '.')} · Peak ${formatDb(analysis.peakDb)}`
+                        : decoding
+                          ? 'Analysing...'
+                          : ''}
                     </span>
                   </div>
                   {buffer ? (
@@ -298,12 +554,15 @@ export default function AudioNormaliser() {
                     </div>
                   )}
 
-                  <div className="flex items-center justify-between pt-1">
+                  <div className="flex items-center justify-between gap-2 pt-1">
                     <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--primary)]">
-                      After Normalization ({targetPeak} dBFS)
+                      After DSP Preview
+                      {enableNormalize ? ` (${targetPeak} dBFS)` : ''}
                     </span>
                     <span className="font-mono text-[11px] text-[var(--fg)] tabular-nums">
-                      {analysis ? `Gain ${formatSignedDb(gainDb)}` : ''}
+                      {dspPreview
+                        ? `${formatTimestamp(dspPreview.duration * 1000, '.')} · Gain ${formatSignedDb(dspPreview.appliedGainDb)}`
+                        : ''}
                     </span>
                   </div>
                   {buffer ? (
@@ -314,6 +573,12 @@ export default function AudioNormaliser() {
                   ) : (
                     <div className="h-24 flex items-center justify-center bg-[var(--card)] border border-[var(--border)] font-mono text-xs text-[var(--muted-fg)]">
                       Waiting for audio decode
+                    </div>
+                  )}
+
+                  {dspPreview && removeSilence && dspPreview.removedSilenceSec > 0 && (
+                    <div className="font-mono text-[11px] text-[var(--success)]">
+                      Silence trimmer removed {dspPreview.removedSilenceSec.toFixed(2)}s of dead air (below {silenceThresholdDb} dBFS).
                     </div>
                   )}
                 </div>
@@ -332,12 +597,29 @@ export default function AudioNormaliser() {
         }
         right={
           <>
-            <WorkbenchSection title="Target Peak Ceiling">
-              <div className="space-y-4">
+            <WorkbenchSection
+              title="Peak Normalization"
+              right={
+                <label className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--fg)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enableNormalize}
+                    onChange={(e) => {
+                      setEnableNormalize(e.target.checked);
+                      releaseResult();
+                    }}
+                    className="accent-[var(--primary)]"
+                  />
+                  Enabled
+                </label>
+              }
+            >
+              <div className="space-y-3">
                 <Segmented
                   value={targetPeak}
                   onChange={(val) => {
                     setTargetPeak(val);
+                    setEnableNormalize(true);
                     releaseResult();
                   }}
                   columns={3}
@@ -370,7 +652,7 @@ export default function AudioNormaliser() {
                       Applied Gain
                     </div>
                     <div className="font-mono text-sm font-semibold tabular-nums text-[var(--primary)] mt-0.5">
-                      {analysis ? formatSignedDb(gainDb) : '--'}
+                      {dspPreview ? formatSignedDb(dspPreview.appliedGainDb) : '--'}
                     </div>
                   </div>
                   <div className="bg-[var(--bg)] p-2.5">
@@ -384,44 +666,155 @@ export default function AudioNormaliser() {
                     </div>
                   </div>
                 </div>
+              </div>
+            </WorkbenchSection>
+
+            <WorkbenchSection title="Web Audio DSP Effects">
+              <div className="space-y-4">
+                {/* Remove Silence */}
+                <div className="space-y-2 border border-[var(--border)] bg-[var(--bg)] p-3">
+                  <label className="flex items-center justify-between font-mono text-xs font-semibold text-[var(--fg)] cursor-pointer">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Scissors className="w-3.5 h-3.5 text-[var(--primary)]" />
+                      Remove Silence
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={removeSilence}
+                      onChange={(e) => {
+                        setRemoveSilence(e.target.checked);
+                        releaseResult();
+                      }}
+                      className="accent-[var(--primary)]"
+                    />
+                  </label>
+                  {removeSilence && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex justify-between font-mono text-[11px]">
+                        <span className="text-[var(--muted-fg)]">Silence Threshold</span>
+                        <span className="tabular-nums text-[var(--fg)]">{silenceThresholdDb} dB</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-60}
+                        max={-20}
+                        step={1}
+                        value={silenceThresholdDb}
+                        onChange={(e) => {
+                          setSilenceThresholdDb(Number(e.target.value));
+                          releaseResult();
+                        }}
+                        className="app-slider"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Reverse Audio */}
+                <label className="flex items-center justify-between border border-[var(--border)] bg-[var(--bg)] p-3 font-mono text-xs font-semibold text-[var(--fg)] cursor-pointer">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Repeat className="w-3.5 h-3.5 text-[var(--primary)]" />
+                    Reverse Audio
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={reverseAudio}
+                    onChange={(e) => {
+                      setReverseAudio(e.target.checked);
+                      releaseResult();
+                    }}
+                    className="accent-[var(--primary)]"
+                  />
+                </label>
+
+                {/* Speed / Playback Rate */}
+                <div className="space-y-2 border border-[var(--border)] bg-[var(--bg)] p-3">
+                  <div className="flex items-center justify-between font-mono text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--fg)]">
+                      <FastForward className="w-3.5 h-3.5 text-[var(--primary)]" />
+                      Speed / Playback Rate
+                    </span>
+                    <span className="tabular-nums font-semibold text-[var(--primary)]">
+                      {playbackRate.toFixed(2)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.0}
+                    step={0.05}
+                    value={playbackRate}
+                    onChange={(e) => {
+                      setPlaybackRate(Number(e.target.value));
+                      releaseResult();
+                    }}
+                    className="app-slider"
+                  />
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {[0.75, 1.0, 1.25, 1.5, 2.0].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          setPlaybackRate(preset);
+                          releaseResult();
+                        }}
+                        className={`px-2 py-0.5 font-mono text-[11px] border cursor-pointer ${
+                          Math.abs(playbackRate - preset) < 0.01
+                            ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-fg)]'
+                            : 'border-[var(--border)] bg-[var(--card)] text-[var(--muted-fg)] hover:text-[var(--fg)]'
+                        }`}
+                      >
+                        {preset}x
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
                 <button
                   type="button"
-                  onClick={handleNormalise}
-                  disabled={!buffer || !analysis || decoding || normalising}
+                  onClick={handleRender}
+                  disabled={!buffer || !analysis || decoding || processing}
                   className="wb-btn-primary w-full py-2.5"
                 >
-                  {normalising ? (
+                  {processing ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      Normalising...
+                      Rendering DSP WAV...
                     </>
                   ) : (
                     <>
                       <Gauge className="w-4 h-4" />
-                      Normalise &amp; Render WAV
+                      Apply DSP &amp; Render WAV
                     </>
                   )}
                 </button>
               </div>
             </WorkbenchSection>
 
-            <WorkbenchSection title="Normalised Output">
+            <WorkbenchSection title="Processed Output">
               {resultBlob && resultUrl ? (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between font-mono text-xs">
                     <span className="inline-flex items-center gap-1.5 text-[var(--success)] font-semibold">
                       <Volume2 className="w-3.5 h-3.5" />
-                      Normalised WAV
+                      Processed WAV
                     </span>
                     <span className="text-[var(--muted-fg)] tabular-nums">
                       {formatBytes(resultBlob.size)}
                     </span>
                   </div>
-                  {resultAnalysis && (
-                    <div className="font-mono text-[11px] text-[var(--muted-fg)] tabular-nums">
-                      Output Peak: {formatDb(resultAnalysis.peakDb)} · Output RMS:{' '}
-                      {formatDb(resultAnalysis.rmsDb)}
+                  {resultStats && (
+                    <div className="font-mono text-[11px] text-[var(--muted-fg)] tabular-nums space-y-0.5">
+                      <div>
+                        Peak: {formatDb(resultStats.peakDb)} · RMS: {formatDb(resultStats.rmsDb)}
+                      </div>
+                      <div>
+                        Duration: {formatTimestamp(resultStats.duration * 1000, '.')}
+                        {resultStats.removedSilenceSec > 0
+                          ? ` (-${resultStats.removedSilenceSec.toFixed(2)}s silence)`
+                          : ''}
+                      </div>
                     </div>
                   )}
                   <audio src={resultUrl} controls className="w-full" />
@@ -431,12 +824,12 @@ export default function AudioNormaliser() {
                     className="wb-btn-primary w-full"
                   >
                     <Download className="w-4 h-4" />
-                    Download Normalised .wav
+                    Download Processed .wav
                   </button>
                 </div>
               ) : (
                 <p className="font-mono text-xs text-[var(--muted-fg)]">
-                  Select a target peak level and click Normalise &amp; Render WAV to audition and export.
+                  Configure normalization and Web Audio DSP effects, then click Apply DSP &amp; Render WAV to audition and export.
                 </p>
               )}
             </WorkbenchSection>

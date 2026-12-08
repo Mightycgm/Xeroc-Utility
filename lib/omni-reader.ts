@@ -1,4 +1,11 @@
 import { ALL_TOOLS, type ToolItem } from './tools-registry';
+import {
+  detectMagicBytes,
+  inspectFileMagicBytes,
+  type MagicByteResult,
+} from './engines/magic-bytes';
+
+export { detectMagicBytes, inspectFileMagicBytes, type MagicByteResult };
 
 export interface OmniAnswer {
   label: string;
@@ -197,20 +204,33 @@ export function matchToolsForQuery(query: string): ToolItem[] {
   });
 }
 
-export function matchToolsForFile(file: File): ToolItem[] {
+export function matchToolsForFile(file: File, magic?: MagicByteResult): ToolItem[] {
   const name = file.name.toLowerCase();
-  const type = file.type.toLowerCase();
+  const declaredType = file.type.toLowerCase();
+  const detectedType = magic?.detected ? magic.mime.toLowerCase() : '';
+  const detectedExts = magic?.detected ? magic.extensions.map((ext) => `.${ext.toLowerCase()}`) : [];
+
   return ALL_TOOLS.filter((tool) => {
     if (!tool.accepts || tool.accepts.length === 0) return false;
     return tool.accepts.some((rule) => {
       const r = rule.toLowerCase();
+      if (r === '*/*' || r === '*') return true;
       if (r.endsWith('/*')) {
-        return type.startsWith(r.slice(0, -1));
+        const prefix = r.slice(0, -1);
+        return declaredType.startsWith(prefix) || (detectedType !== '' && detectedType.startsWith(prefix));
       }
       if (r.startsWith('.')) {
-        return name.endsWith(r);
+        return name.endsWith(r) || detectedExts.includes(r);
       }
-      return type === r;
+      return declaredType === r || (detectedType !== '' && detectedType === r);
     });
   });
+}
+
+export async function matchToolsForFileAsync(
+  file: File
+): Promise<{ tools: ToolItem[]; magic: MagicByteResult }> {
+  const magic = await inspectFileMagicBytes(file);
+  const tools = matchToolsForFile(file, magic);
+  return { tools, magic };
 }
